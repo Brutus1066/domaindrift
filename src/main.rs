@@ -5,9 +5,12 @@ use domaindrift::live::Live;
 use domaindrift::model::{self, Snapshot};
 use domaindrift::{demo, report, run, store};
 use serde::Deserialize;
+use std::io::IsTerminal;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+
+mod menu;
 
 /// Watch your own domains and see what changed: DNS records, mail policy (SPF, DMARC, MTA-STS,
 /// DKIM), the TLS certificate and where http:// and https:// lead, compared with a baseline you
@@ -26,6 +29,8 @@ The baseline is kept in %LOCALAPPDATA%\\domaindrift (or ~/.local/state/domaindri
 
 #[derive(Subcommand)]
 enum Command {
+    /// The interactive menu (also shown when run in a terminal with no arguments).
+    Menu,
     /// Check names and show what changed since the baseline (the default). Names checked for
     /// the first time are added to the baseline.
     Check(CheckArgs),
@@ -288,7 +293,12 @@ fn forget(names: &[String], baseline: Option<&PathBuf>) -> Result<ExitCode, Stri
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let bare = std::env::args_os().len() == 1
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal();
     let result = match &cli.command {
+        None if bare => menu::run().map(ExitCode::from),
+        Some(Command::Menu) => menu::run().map(ExitCode::from),
         None => check(&cli.check, false),
         Some(Command::Check(a)) => check(a, false),
         Some(Command::Accept(a)) => check(a, true),

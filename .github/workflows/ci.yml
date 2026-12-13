@@ -1,0 +1,44 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup component add clippy rustfmt
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      - name: The menu opens in a real terminal
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --locked
+          printf 'q\n' | script -qec ./target/debug/domaindrift /dev/null | tee menu.txt
+          grep -q 'Quit' menu.txt
+      - name: The demo (offline) reports changes
+        shell: bash
+        run: |
+          cargo run --locked -- demo || [ $? -eq 2 ]
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.89 --profile minimal
+      - run: cargo +1.89 check --all-targets --locked

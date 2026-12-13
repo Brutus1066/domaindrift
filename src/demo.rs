@@ -115,7 +115,7 @@ pub fn snapshots() -> (Snapshot, Snapshot) {
                 "v=DMARC1; p=none",
                 "c42e6a1b7f3d09e8a5b2c4d6e8f0a1b3c5d7e9f1a2b4c6d8e0f1a3b5c7d9e2f4",
                 "2027-03-07T08:14:02Z",
-                "v=spf1 mx include:_spf.mailhost.example include:spf.bulk-sender.example include:relay.example.net -all",
+                "v=spf1 mx include:_spf.mailhost.example include:bulk.example include:relay.example -all",
                 "12",
             ),
             shop("example-shop.storefront-host.example: does not exist"),

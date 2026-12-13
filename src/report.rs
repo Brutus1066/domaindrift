@@ -19,6 +19,8 @@ const CYAN: Style = AnsiColor::BrightCyan.on_default();
 
 /// Values longer than this are cut short unless --all is given.
 const SHORT: usize = 110;
+/// A change longer than this is shown as two lines.
+const TWO_LINES: usize = 62;
 
 const LOGO: [&str; 5] = [
     r" ____                        _       ____       _  __ _   ",
@@ -198,7 +200,15 @@ fn print_host(h: &HostReport, all: bool) {
     }
     for c in &h.changes {
         let (st, tag, label, text) = change_line(c, all);
-        println!("    {st}{tag}{st:#} {:<22} {text}", label);
+        match c {
+            // Too long for one line: what it was, then what it is.
+            Change::Changed { old, new, .. } if text.chars().count() > TWO_LINES => {
+                println!("    {st}{tag}{st:#} {label}");
+                println!("        {DIM}was{DIM:#} {}", cut(&values(old), all));
+                println!("        {BOLD}now{BOLD:#} {}", cut(&values(new), all));
+            }
+            _ => println!("    {st}{tag}{st:#} {label:<22} {text}"),
+        }
     }
     for f in &shown {
         print_finding(f, "    ");

@@ -1,0 +1,188 @@
+//! A check put together: what each name looks like now, what changed since the baseline, and
+//! the problems found. Also how the baseline is updated.
+
+use crate::checks::{self, Finding, Severity};
+use crate::diff::{self, Change};
+use crate::model::{Fact, Host, Snapshot};
+use serde::Serialize;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HostReport {
+    pub name: String,
+    /// No baseline for this name before this run.
+    pub first: bool,
+    pub changes: Vec<Change>,
+    pub findings: Vec<Finding>,
+    pub facts: Host,
+}
+
+impl HostReport {
+    pub fn unchecked(&self) -> usize {
+        if self.first {
+            self.facts
+                .facts
+                .values()
+                .filter(|f| matches!(f, Fact::Unchecked(_)))
+                .count()
+        } else {
+            self.changes
+                .iter()
+                .filter(|c| matches!(c, Change::Unchecked { .. }))
+                .count()
+        }
+    }
+    pub fn counted_changes(&self) -> usize {
+        self.changes.iter().filter(|c| c.counts()).count()
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Report {
+    pub schema: u32,
+    pub tool: String,
+    pub version: String,
+    pub checked_at: String,
+    /// When the baseline compared with was last accepted.
+    pub baseline_at: Option<String>,
+    pub hosts: Vec<HostReport>,
+}
+
+impl Report {
+    pub fn changes(&self) -> usize {
+        self.hosts.iter().map(HostReport::counted_changes).sum()
+    }
+    pub fn unchecked(&self) -> usize {
+        self.hosts.iter().map(HostReport::unchecked).sum()
+    }
+    pub fn findings(&self) -> impl Iterator<Item = &Finding> {
+        self.hosts.iter().flat_map(|h| &h.findings)
+    }
+    pub fn count(&self, s: Severity) -> usize {
+        self.findings().filter(|f| f.severity == s).count()
+    }
+    /// 2: changes, or findings at `fail_on` or worse; 3: otherwise something could not be
+    /// checked; 0: nothing.
+    pub fn exit_code(&self, fail_on: Option<Severity>) -> u8 {
+        let bad = fail_on.is_some_and(|lvl| self.findings().any(|f| f.severity <= lvl));
+        if self.changes() > 0 || bad {
+            2
+        } else if self.unchecked() > 0 {
+            3
+        } else {
+            0
+        }
+    }
+}
+
+/// Compares each name checked now with the baseline.
+pub fn build(baseline: Option<&Snapshot>, now: &Snapshot, now_secs: i64) -> Report {
+    let hosts = now
+        .hosts
+        .iter()
+        .map(|h| {
+            let old = baseline.and_then(|b| b.host(&h.name));
+            HostReport {
+                name: h.name.clone(),
+                first: old.is_none(),
+                changes: old.map(|o| diff::compare(o, h)).unwrap_or_default(),
+                findings: checks::check(h, now_secs),
+                facts: h.clone(),
+            }
+        })
+        .collect();
+    Report {
+        schema: crate::model::SCHEMA,
+        tool: "domaindrift".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        checked_at: now.collected_at.clone(),
+        baseline_at: baseline.map(|b| b.collected_at.clone()),
+        hosts,
+    }
+}
+
+/// The baseline after a run. With `all`, every name checked is accepted as it is now; without,
+/// only names that had no baseline yet are added. Names not checked are kept as they were.
+pub fn updated_baseline(baseline: Option<&Snapshot>, now: &Snapshot, all: bool) -> Snapshot {
+    let mut hosts: Vec<Host> = baseline.map(|b| b.hosts.clone()).unwrap_or_default();
+    for h in &now.hosts {
+        match hosts.iter_mut().find(|b| b.name == h.name) {
+            Some(b) if all => *b = diff::accept(Some(b), h),
+            Some(_) => {}
+            None => hosts.push(diff::accept(None, h)),
+        }
+    }
+    hosts.sort_by(|a, b| a.name.cmp(&b.name));
+    let at = if all || baseline.is_none() {
+        now.collected_at.clone()
+    } else {
+        baseline.map(|b| b.collected_at.clone()).unwrap_or_default()
+    };
+    Snapshot::new(at, hosts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snap(hosts: Vec<Host>) -> Snapshot {
+        Snapshot::new("2026-12-13T00:00:00Z".into(), hosts)
+    }
+    fn host(name: &str, mx: &str) -> Host {
+        let mut h = Host::new(name);
+        h.set("dns.name", Fact::one("exists"));
+        h.set("dns.MX", Fact::one(mx));
+        h
+    }
+
+    #[test]
+    fn first_run_then_change_then_accept() {
+        let now = snap(vec![host("a.org", "10 mx.a.org")]);
+        let r = build(None, &now, 0);
+        assert!(r.hosts[0].first);
+        assert_eq!(r.exit_code(Some(Severity::High)), 0);
+        let base = updated_baseline(None, &now, false);
+        assert_eq!(base.hosts.len(), 1);
+
+        let later = snap(vec![
+            host("a.org", "10 mx.evil.org"),
+            host("b.org", "10 mx.b.org"),
+        ]);
+        let r = build(Some(&base), &later, 0);
+        assert_eq!(r.changes(), 1);
+        assert!(!r.hosts[0].first && r.hosts[1].first);
+        assert_eq!(r.exit_code(None), 2);
+        // a plain check adds the new name but does not accept the change
+        let b2 = updated_baseline(Some(&base), &later, false);
+        assert_eq!(
+            b2.host("a.org").unwrap().get("dns.MX").unwrap(),
+            ["10 mx.a.org"]
+        );
+        assert!(b2.host("b.org").is_some());
+        // accept takes it
+        let b3 = updated_baseline(Some(&b2), &later, true);
+        assert_eq!(
+            b3.host("a.org").unwrap().get("dns.MX").unwrap(),
+            ["10 mx.evil.org"]
+        );
+        assert_eq!(build(Some(&b3), &later, 0).changes(), 0);
+    }
+
+    #[test]
+    fn exit_codes() {
+        let base = snap(vec![host("a.org", "10 mx.a.org")]);
+        let mut h = host("a.org", "10 mx.a.org");
+        h.set("tls.certificate", Fact::Unchecked("timed out".into()));
+        let r = build(Some(&base), &snap(vec![h.clone()]), 0);
+        assert_eq!(r.exit_code(Some(Severity::High)), 3);
+        // a finding at the level asked for wins over "could not check"
+        h.set("mail.SPF", Fact::one("v=spf1 +all"));
+        let r = build(Some(&base), &snap(vec![h.clone()]), 0);
+        assert_eq!(r.exit_code(Some(Severity::High)), 2);
+        assert_eq!(r.exit_code(None), 2); // the SPF record is new: a change
+        let base2 = updated_baseline(Some(&base), &snap(vec![h.clone()]), true);
+        let r = build(Some(&base2), &snap(vec![h]), 0);
+        assert_eq!(r.changes(), 0);
+        assert_eq!(r.exit_code(None), 3);
+        assert_eq!(r.exit_code(Some(Severity::Medium)), 2);
+    }
+}

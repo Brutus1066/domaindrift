@@ -55,124 +55,12 @@ pub fn set_facts(h: &mut Host, page: &Page) {
     }
 }
 
-/// The sources of one CSP directive, by directive name (the first one, as browsers do).
-fn directive<'a>(csp: &'a str, name: &str) -> Option<Vec<&'a str>> {
-    csp.split([';', ','])
-        .map(str::trim)
-        .filter(|d| !d.is_empty())
-        .find_map(|d| {
-            let mut t = d.split_whitespace();
-            t.next()
-                .filter(|n| n.eq_ignore_ascii_case(name))
-                .map(|_| t.collect())
-        })
-}
-
-/// What is weak about the policy, in plain words; empty when nothing is. Several policies
-/// (several headers, joined with ", ") are all enforced, so only what every one of them
-/// allows is weak.
-pub fn csp_weaknesses(csp: &str) -> Vec<&'static str> {
-    let mut each = csp.split(',').map(weaknesses_of_one);
-    let first = each.next().unwrap_or_default();
-    let rest: Vec<Vec<&'static str>> = each.collect();
-    first
-        .into_iter()
-        .filter(|w| rest.iter().all(|r| r.contains(w)))
-        .collect()
-}
-
-/// What is weak about one policy. Looks only at where scripts may come from (`script-src`,
-/// else `default-src`), because that is what stops injected script from running.
-fn weaknesses_of_one(csp: &str) -> Vec<&'static str> {
-    let Some(src) = directive(csp, "script-src").or_else(|| directive(csp, "default-src")) else {
-        return vec!["it does not limit where scripts come from (no script-src or default-src)"];
-    };
-    let has = |s: &str| src.iter().any(|t| t.eq_ignore_ascii_case(s));
-    // A nonce, a hash or strict-dynamic makes browsers ignore 'unsafe-inline'.
-    let guarded = has("'strict-dynamic'")
-        || src.iter().any(|t| {
-            let t = t.to_ascii_lowercase();
-            t.starts_with("'nonce-")
-                || t.starts_with("'sha256-")
-                || t.starts_with("'sha384-")
-                || t.starts_with("'sha512-")
-        });
-    let mut v = Vec::new();
-    if has("'unsafe-inline'") && !guarded {
-        v.push("it allows inline scripts ('unsafe-inline')");
-    }
-    if has("'unsafe-eval'") {
-        v.push("it allows eval ('unsafe-eval')");
-    }
-    if ["*", "http:", "https:", "data:"].iter().any(|s| has(s)) {
-        v.push("it allows scripts from any site (*, http:, https: or data:)");
-    }
-    v
-}
-
-/// Whether the page may not be shown inside someone else's frame (clickjacking).
-pub fn frame_protected(frame_options: Option<&str>, csp: Option<&str>) -> bool {
-    frame_options.is_some_and(|v| !v.trim().is_empty())
-        || csp.is_some_and(|c| directive(c, "frame-ancestors").is_some())
-}
-
-/// A Server or X-Powered-By value that names a version (`nginx/1.18.0`, `PHP/7.4.3`): it tells
-/// anyone which known flaws to try.
-pub fn names_a_version(v: &str) -> bool {
-    v.chars().any(|c| c.is_ascii_digit())
-}
+pub use kindware_core::headers::{csp_weaknesses, frame_protected, names_a_version};
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::net::Cookie;
-
-    #[test]
-    fn weak_and_strong_policies() {
-        assert_eq!(
-            csp_weaknesses("default-src 'self'; img-src *"),
-            Vec::<&str>::new()
-        );
-        assert_eq!(
-            csp_weaknesses("img-src 'self'"),
-            ["it does not limit where scripts come from (no script-src or default-src)"]
-        );
-        assert_eq!(
-            csp_weaknesses("script-src 'self' 'unsafe-inline' 'unsafe-eval' https:").len(),
-            3
-        );
-        // a nonce, hash or strict-dynamic makes browsers ignore 'unsafe-inline'
-        assert!(csp_weaknesses("script-src 'nonce-abc' 'unsafe-inline'").is_empty());
-        assert!(csp_weaknesses("script-src 'sha256-abc' 'unsafe-inline'").is_empty());
-        assert!(csp_weaknesses("script-src 'strict-dynamic' 'unsafe-inline'").is_empty());
-        // script-src wins over default-src
-        assert!(csp_weaknesses("default-src *; script-src 'self'").is_empty());
-        // several headers joined with ", " are all enforced: the strict one holds
-        assert_eq!(csp_weaknesses("default-src 'self', script-src *").len(), 0);
-        assert_eq!(csp_weaknesses("script-src *, script-src *").len(), 1);
-        assert_eq!(csp_weaknesses("img-src *, default-src 'self'").len(), 0);
-        assert_eq!(csp_weaknesses("DEFAULT-SRC 'UNSAFE-INLINE'").len(), 1);
-    }
-
-    #[test]
-    fn framing() {
-        assert!(frame_protected(Some("DENY"), None));
-        assert!(frame_protected(
-            None,
-            Some("default-src 'self'; frame-ancestors 'none'")
-        ));
-        assert!(!frame_protected(None, Some("default-src 'self'")));
-        assert!(!frame_protected(Some("  "), None));
-        assert!(!frame_protected(None, None));
-    }
-
-    #[test]
-    fn versions() {
-        assert!(names_a_version("nginx/1.18.0 (Ubuntu)"));
-        assert!(names_a_version("PHP/7.4.3"));
-        assert!(!names_a_version("cloudflare"));
-        assert!(!names_a_version("nginx"));
-    }
 
     #[test]
     fn facts_for_each_kind_of_answer() {

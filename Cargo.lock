@@ -837,8 +837,8 @@ dependencies = [
 
 [[package]]
 name = "kindware-core"
-version = "0.1.1"
-source = "git+ssh://git@ssh-git.lazyfrog.io/k3rm1t/kindware-core.git?rev=01bf36e16f114ca60c5283f4e64b5d50c33cbb6b#01bf36e16f114ca60c5283f4e64b5d50c33cbb6b"
+version = "0.1.2"
+source = "git+ssh://git@ssh-git.lazyfrog.io/k3rm1t/kindware-core.git?rev=72c2fe6503b43cc66606844cfa3cb3b1426770ca#72c2fe6503b43cc66606844cfa3cb3b1426770ca"
 dependencies = [
  "clap",
  "serde",

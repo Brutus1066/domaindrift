@@ -13,6 +13,7 @@ categories = ["command-line-utilities", "network-programming"]
 include = ["src/", "tests/", "README.md", "CHANGELOG.md", "LICENSE-*"]
 
 [dependencies]
+kindware-core = { git = "ssh://git@ssh-git.lazyfrog.io/k3rm1t/kindware-core.git", rev = "01bf36e16f114ca60c5283f4e64b5d50c33cbb6b" }
 anstream = "1.0.1"
 anstyle = "1.0.15"
 clap = { version = "4.6.10", features = ["derive"] }

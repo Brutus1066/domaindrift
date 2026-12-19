@@ -55,6 +55,10 @@ baseline and diff code handles "a header went away" with no new diff logic.
 - Left out on purpose: SameSite findings (browsers default to Lax), Permissions-Policy findings
   (too much noise), COOP/COEP/CORP, reading headers from other paths than `/`.
 
+## Stage 2 of the suite plan (branch `core-0.2`, 2026-12-19)
+
+Moved onto `kindware-core` (private Gitea repo, git dependency on a fixed rev): the Severity type and the exit-code contract (0 clean, 1 findings at --fail-on, 2 could not check/run, 3 changed but fine). This is a breaking change of the exit codes; see CHANGELOG. NOT done on purpose: the shared flags (`--jsonl --baseline ...`): domaindrift's `--baseline` means its snapshot file, a different thing from the core's finding-id list, and `--json` writes one document. Next: fold webdossier's header logic into the same collector (see SUITE-PLAN-kindware-tools.md).
+
 ## Checks run
 
 `cargo test` (57 tests, all passing), `cargo clippy --all-targets -- -D warnings`, and a live

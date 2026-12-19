@@ -130,7 +130,7 @@ fn print_finding(f: &Finding, indent: &str) {
     let st = severity_style(f.severity);
     println!(
         "{indent}{st}{:<6}{st:#} {BOLD}{}{BOLD:#}",
-        f.severity.label(),
+        f.severity.to_string(),
         f.title
     );
     let pad = format!("{indent}       ");
@@ -312,7 +312,7 @@ pub fn markdown(r: &Report) -> String {
             let _ = writeln!(
                 s,
                 "- **{}** {}. {} Fix: {}",
-                f.severity.label(),
+                f.severity,
                 md(&f.title),
                 md(&f.why),
                 md(&f.fix)

@@ -60,17 +60,27 @@ impl Report {
     pub fn count(&self, s: Severity) -> usize {
         self.findings().filter(|f| f.severity == s).count()
     }
-    /// 2: changes, or findings at `fail_on` or worse; 3: otherwise something could not be
-    /// checked; 0: nothing.
+    /// The Kindware exit codes. 1: findings at `fail_on` or worse; 3: otherwise something
+    /// changed since the baseline; 2: otherwise something could not be checked; 0: nothing.
     pub fn exit_code(&self, fail_on: Option<Severity>) -> u8 {
-        let bad = fail_on.is_some_and(|lvl| self.findings().any(|f| f.severity <= lvl));
-        if self.changes() > 0 || bad {
-            2
+        let bad = fail_on.is_some_and(|lvl| self.findings().any(|f| f.severity >= lvl));
+        if bad {
+            kindware_core::exit::FINDINGS
+        } else if self.changes() > 0 {
+            kindware_core::exit::CHANGED
         } else if self.unchecked() > 0 {
-            3
+            kindware_core::exit::COULD_NOT_RUN
         } else {
-            0
+            kindware_core::exit::CLEAN
         }
+    }
+
+    /// Every finding as a `kindware_core::Finding` about its name, for the suite's digest.
+    pub fn core_findings(&self) -> Vec<kindware_core::Finding> {
+        self.hosts
+            .iter()
+            .flat_map(|h| h.findings.iter().map(|f| f.to_core(&h.name)))
+            .collect()
     }
 }
 
@@ -150,7 +160,7 @@ mod tests {
         let r = build(Some(&base), &later, 0);
         assert_eq!(r.changes(), 1);
         assert!(!r.hosts[0].first && r.hosts[1].first);
-        assert_eq!(r.exit_code(None), 2);
+        assert_eq!(r.exit_code(None), 3);
         // a plain check adds the new name but does not accept the change
         let b2 = updated_baseline(Some(&base), &later, false);
         assert_eq!(
@@ -172,17 +182,39 @@ mod tests {
         let base = snap(vec![host("a.org", "10 mx.a.org")]);
         let mut h = host("a.org", "10 mx.a.org");
         h.set("tls.certificate", Fact::Unchecked("timed out".into()));
+        // only "could not check": 2
         let r = build(Some(&base), &snap(vec![h.clone()]), 0);
-        assert_eq!(r.exit_code(Some(Severity::High)), 3);
-        // a finding at the level asked for wins over "could not check"
+        assert_eq!(r.changes(), 0);
+        assert_eq!(r.exit_code(Some(Severity::High)), 2);
+        // a finding at the level asked for: 1, even though something also changed
         h.set("mail.SPF", Fact::one("v=spf1 +all"));
         let r = build(Some(&base), &snap(vec![h.clone()]), 0);
-        assert_eq!(r.exit_code(Some(Severity::High)), 2);
-        assert_eq!(r.exit_code(None), 2); // the SPF record is new: a change
+        assert_eq!(r.exit_code(Some(Severity::High)), 1);
+        // the same without asking for findings: the SPF record is new, a change: 3
+        assert_eq!(r.exit_code(None), 3);
+        // accepted: no change left, but one thing still could not be checked: 2
         let base2 = updated_baseline(Some(&base), &snap(vec![h.clone()]), true);
         let r = build(Some(&base2), &snap(vec![h]), 0);
         assert_eq!(r.changes(), 0);
-        assert_eq!(r.exit_code(None), 3);
-        assert_eq!(r.exit_code(Some(Severity::Medium)), 2);
+        assert_eq!(r.exit_code(None), 2);
+        assert_eq!(r.exit_code(Some(Severity::Medium)), 1);
+    }
+
+    #[test]
+    fn findings_become_core_findings_about_their_name() {
+        let base = snap(vec![host("a.org", "10 mx.a.org")]);
+        let mut h = host("a.org", "10 mx.a.org");
+        h.set("mail.SPF", Fact::one("v=spf1 +all"));
+        let r = build(Some(&base), &snap(vec![h]), 0);
+        let core = r.core_findings();
+        let f = core.iter().find(|f| f.kind == "mail.spf-pass-all").unwrap();
+        assert_eq!(f.subject, "a.org");
+        assert_eq!(f.severity, Severity::High);
+        assert!(
+            f.detail.contains("End the record with -all"),
+            "{}",
+            f.detail
+        );
+        assert_eq!(f.json()["schema"], "kindware.finding/1");
     }
 }

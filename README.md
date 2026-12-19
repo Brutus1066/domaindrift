@@ -48,7 +48,7 @@ dkim = ["google", "selector1"]
 
 ### On a schedule
 
-Exit codes: `0` nothing changed and nothing at `--fail-on` (default `high`), `2` changes or findings, `3` something could not be checked (and nothing else), `1` error. A cron job or scheduled task can run `domaindrift check` and alert on anything but 0:
+Exit codes (the same in every Kindware tool): `0` nothing to report, `1` findings at `--fail-on` (default `high`) or worse, `2` something could not be checked or the run failed, `3` something changed since the baseline but nothing is wrong. A cron job or scheduled task can run `domaindrift check` and alert on anything but 0:
 
 ```
 0 7 * * *  domaindrift check --report /var/log/domaindrift.md || mail -s "Domains changed" you@example.com < /var/log/domaindrift.md

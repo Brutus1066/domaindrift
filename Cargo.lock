@@ -369,6 +369,7 @@ dependencies = [
  "clap",
  "hickory-resolver",
  "jiff",
+ "kindware-core",
  "rcgen",
  "rustls",
  "serde",
@@ -832,6 +833,16 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "kindware-core"
+version = "0.1.1"
+source = "git+ssh://git@ssh-git.lazyfrog.io/k3rm1t/kindware-core.git?rev=01bf36e16f114ca60c5283f4e64b5d50c33cbb6b#01bf36e16f114ca60c5283f4e64b5d50c33cbb6b"
+dependencies = [
+ "clap",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

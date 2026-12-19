@@ -32,7 +32,7 @@ fn code(o: &Output) -> i32 {
 fn demo_text() {
     let o = run(&["demo"]);
     let t = text(&o);
-    assert_eq!(code(&o), 2, "{t}");
+    assert_eq!(code(&o), 1, "{t}");
     for want in [
         "example.com",
         "+ NEW     DNS MX",
@@ -58,7 +58,7 @@ fn demo_json_and_reports() {
     let d = tempfile::tempdir().unwrap();
     let md = d.path().join("r.md");
     let js = d.path().join("r.json");
-    assert_eq!(code(&run(&["demo", "--report", md.to_str().unwrap()])), 2);
+    assert_eq!(code(&run(&["demo", "--report", md.to_str().unwrap()])), 1);
     assert_eq!(
         code(&run(&[
             "demo",
@@ -67,7 +67,8 @@ fn demo_json_and_reports() {
             "--fail-on",
             "never"
         ])),
-        2
+        3,
+        "changes, but no finding is asked for"
     );
     let m = std::fs::read_to_string(&md).unwrap();
     assert!(m.starts_with("# DomainDrift report"), "{m}");
@@ -79,7 +80,7 @@ fn demo_json_and_reports() {
         serde_json::from_str(&std::fs::read_to_string(&js).unwrap()).unwrap();
     assert_eq!(j["schema"], 1);
     let bad = run(&["demo", "--report", d.path().join("r.txt").to_str().unwrap()]);
-    assert_eq!(code(&bad), 1);
+    assert_eq!(code(&bad), 2);
     assert!(text(&bad).contains(".md or .json"));
 }
 
@@ -89,23 +90,23 @@ fn errors_before_any_network_use() {
     let base = d.path().join("b.json");
     let b = base.to_str().unwrap();
     let o = run(&["check", "--baseline", b]);
-    assert_eq!(code(&o), 1);
+    assert_eq!(code(&o), 2);
     assert!(text(&o).contains("give the names to check"), "{}", text(&o));
     let o = run(&["check", "1.2.3.4", "--baseline", b]);
-    assert_eq!(code(&o), 1);
+    assert_eq!(code(&o), 2);
     assert!(text(&o).contains("is an address"));
     let o = run(&["bad name", "--baseline", b]);
-    assert_eq!(code(&o), 1);
+    assert_eq!(code(&o), 2);
     let cfg = d.path().join("c.toml");
     std::fs::write(&cfg, "names = [\"x.org\"]\nnmaes = []\n").unwrap();
     let o = run(&["check", "--config", cfg.to_str().unwrap(), "--baseline", b]);
-    assert_eq!(code(&o), 1);
+    assert_eq!(code(&o), 2);
     assert!(text(&o).contains("nmaes"), "{}", text(&o));
     let o = run(&["check", "x.org", "--dkim", "bad selector", "--baseline", b]);
-    assert_eq!(code(&o), 1);
+    assert_eq!(code(&o), 2);
     std::fs::write(&base, "{ damaged").unwrap();
     let o = run(&["check", "x.org", "--baseline", b]);
-    assert_eq!(code(&o), 1);
+    assert_eq!(code(&o), 2);
     assert!(text(&o).contains("damaged"), "{}", text(&o));
 }
 
@@ -134,7 +135,7 @@ fn forget_names() {
     assert_eq!(left["hosts"].as_array().unwrap().len(), 1);
     assert_eq!(left["hosts"][0]["name"], "b.org");
     let o = run(&["forget", "c.org", "--baseline", b]);
-    assert_eq!(code(&o), 1);
+    assert_eq!(code(&o), 2);
     assert!(text(&o).contains("not in the baseline"));
 }
 

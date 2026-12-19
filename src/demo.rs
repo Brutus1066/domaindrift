@@ -180,6 +180,6 @@ mod tests {
             assert!(ids.contains(&want), "{want} missing from {ids:?}");
         }
         assert_eq!(r.count(Severity::High), 2);
-        assert_eq!(r.exit_code(Some(Severity::High)), 2);
+        assert_eq!(r.exit_code(Some(Severity::High)), 1);
     }
 }

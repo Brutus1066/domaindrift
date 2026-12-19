@@ -24,7 +24,7 @@ struct Cli {
     check: CheckArgs,
 }
 
-const EXIT_HELP: &str = "Exit codes: 0 no changes and nothing at --fail-on, 2 changes or findings, 3 something could not be checked (and nothing else), 1 error.
+const EXIT_HELP: &str = "Exit codes (the same in every Kindware tool): 0 nothing to report, 1 findings at --fail-on or worse, 2 could not check or could not run, 3 changed since the baseline but nothing wrong.
 The baseline is kept in %LOCALAPPDATA%\\domaindrift (or ~/.local/state/domaindrift); DOMAINDRIFT_DATA changes it.";
 
 #[derive(Subcommand)]
@@ -65,7 +65,7 @@ struct OutputArgs {
     /// Show findings for information and long values in full.
     #[arg(long)]
     all: bool,
-    /// Exit with 2 for findings at this level or worse.
+    /// Exit with 1 for findings at this level or worse.
     #[arg(long, value_enum, default_value = "high", value_name = "LEVEL")]
     fail_on: FailOn,
 }
@@ -243,7 +243,11 @@ fn check(a: &CheckArgs, accept: bool) -> Result<ExitCode, String> {
             if names.len() == 1 { "" } else { "s" },
             path.display()
         );
-        return Ok(ExitCode::from(if r.unchecked() > 0 { 3 } else { 0 }));
+        return Ok(ExitCode::from(if r.unchecked() > 0 {
+            kindware_core::exit::COULD_NOT_RUN
+        } else {
+            kindware_core::exit::CLEAN
+        }));
     }
     Ok(code)
 }
@@ -265,7 +269,11 @@ fn show(a: &CheckArgs) -> Result<ExitCode, String> {
         }
     }
     let unread = r.unchecked();
-    Ok(ExitCode::from(if unread > 0 { 3 } else { 0 }))
+    Ok(ExitCode::from(if unread > 0 {
+        kindware_core::exit::COULD_NOT_RUN
+    } else {
+        kindware_core::exit::CLEAN
+    }))
 }
 
 fn forget(names: &[String], baseline: Option<&PathBuf>) -> Result<ExitCode, String> {
@@ -310,7 +318,7 @@ fn main() -> ExitCode {
         Ok(c) => c,
         Err(e) => {
             anstream::eprintln!("domaindrift: {e}");
-            ExitCode::from(1)
+            kindware_core::exit::could_not_run()
         }
     }
 }

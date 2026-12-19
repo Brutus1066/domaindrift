@@ -6,25 +6,7 @@ use crate::mail;
 use crate::model::Host;
 use serde::Serialize;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, clap::ValueEnum)]
-#[serde(rename_all = "lowercase")]
-pub enum Severity {
-    High,
-    Medium,
-    Low,
-    Info,
-}
-
-impl Severity {
-    pub fn label(self) -> &'static str {
-        match self {
-            Severity::High => "HIGH",
-            Severity::Medium => "MEDIUM",
-            Severity::Low => "LOW",
-            Severity::Info => "INFO",
-        }
-    }
-}
+pub use kindware_core::Severity;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Finding {
@@ -35,6 +17,19 @@ pub struct Finding {
     pub fix: String,
     /// The fact it is about, such as `mail.SPF`.
     pub fact: &'static str,
+}
+
+impl Finding {
+    /// The same finding in the shape every Kindware tool uses, about the name it was found on.
+    /// The detail is the title and the advice; the id of the check is the kind.
+    pub fn to_core(&self, name: &str) -> kindware_core::Finding {
+        kindware_core::Finding::new(
+            self.severity,
+            self.id,
+            name,
+            format!("{}. {}", self.title, self.fix),
+        )
+    }
 }
 
 fn f(
@@ -338,7 +333,8 @@ pub fn check(h: &Host, now: i64) -> Vec<Finding> {
     if https_ok {
         header_findings(h, &mut v);
     }
-    v.sort_by(|a, b| a.severity.cmp(&b.severity).then_with(|| a.id.cmp(b.id)));
+    // worst first
+    v.sort_by(|a, b| b.severity.cmp(&a.severity).then_with(|| a.id.cmp(b.id)));
     v
 }
 

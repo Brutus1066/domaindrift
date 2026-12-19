@@ -1,6 +1,7 @@
 //! Turns what the network says about each name into facts. A failure is always "could not
 //! check" with the reason, never "none": an unreachable server must not look like a clean one.
 
+use crate::headers::{self, Page};
 use crate::mail;
 use crate::model::{Fact, Host};
 use crate::net::{Dns, Net, Rtype, not_public};
@@ -471,8 +472,9 @@ async fn web_facts<N: Net>(
     // Where http:// and https:// lead.
     for https in [false, true] {
         let key = if https { "web.https" } else { "web.http" };
-        let (chain, hsts) = follow(net, name, https, &targets, opts, scope).await;
+        let Followed { chain, hsts, page } = follow(net, name, https, &targets, opts, scope).await;
         if https {
+            headers::set_facts(h, &page);
             let f = match (hsts, &chain) {
                 (Some(Some(v)), _) => Fact::one(v),
                 (Some(None), _) => Fact::none(),
@@ -565,8 +567,17 @@ pub fn resolve(base: &Url, loc: &str) -> Option<Url> {
     }
 }
 
-/// Follows redirects from `http(s)://name/`. Returns the chain as one value, and for https the
-/// first response's HSTS header (outer None: no HTTPS answer at all).
+/// What following redirects from one start address found.
+struct Followed {
+    /// The chain as one value.
+    chain: Fact,
+    /// For https, the first response's HSTS header (outer None: no HTTPS answer at all).
+    hsts: Option<Option<String>>,
+    /// The headers of the page the chain ended on.
+    page: Page,
+}
+
+/// Follows redirects from `http(s)://name/`.
 async fn follow<N: Net>(
     net: &N,
     name: &str,
@@ -574,7 +585,7 @@ async fn follow<N: Net>(
     first: &[IpAddr],
     opts: &Options,
     scope: &[String],
-) -> (Fact, Option<Option<String>>) {
+) -> Followed {
     let mut url = Url {
         https,
         host: name.to_string(),
@@ -583,6 +594,7 @@ async fn follow<N: Net>(
     };
     let mut steps: Vec<String> = Vec::new();
     let mut hsts = None;
+    let mut page = Page::Unknown("the page was not reached over https".into());
     let mut visited = BTreeSet::new();
     for hop in 0..=MAX_REDIRECTS {
         if !visited.insert(url.show()) {
@@ -618,12 +630,17 @@ async fn follow<N: Net>(
             if hop == 0 {
                 return if is_refused(&last) {
                     let what = if https { "no HTTPS" } else { "no HTTP" };
-                    (
-                        Fact::one(format!("{what} (port {} refused)", url.port)),
-                        None,
-                    )
+                    Followed {
+                        chain: Fact::one(format!("{what} (port {} refused)", url.port)),
+                        hsts: None,
+                        page: Page::NoHttps,
+                    }
                 } else {
-                    (Fact::Unchecked(last), None)
+                    Followed {
+                        page: Page::Unknown(last.clone()),
+                        chain: Fact::Unchecked(last),
+                        hsts: None,
+                    }
                 };
             }
             steps.push(format!("{} ({last})", url.show()));
@@ -634,6 +651,13 @@ async fn follow<N: Net>(
         }
         steps.push(format!("{} {}", url.show(), r.status));
         if !(300..400).contains(&r.status) {
+            page = if !url.https {
+                Page::Unknown("the page is served over plain http".into())
+            } else if r.status >= 400 {
+                Page::Unknown(format!("the page answered {}", r.status))
+            } else {
+                Page::Seen(r.security.clone())
+            };
             break;
         }
         let Some(next) = r.location.as_deref().and_then(|l| resolve(&url, l)) else {
@@ -659,7 +683,11 @@ async fn follow<N: Net>(
         }
         url = next;
     }
-    (Fact::one(steps.join(" -> ")), hsts)
+    Followed {
+        chain: Fact::one(steps.join(" -> ")),
+        hsts,
+        page,
+    }
 }
 
 async fn addresses<N: Net>(net: &N, host: &str, opts: &Options) -> Result<Vec<IpAddr>, String> {
@@ -694,7 +722,7 @@ async fn addresses<N: Net>(net: &N, host: &str, opts: &Options) -> Result<Vec<Ip
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::net::{Cert, Response};
+    use crate::net::{Cert, Cookie, Response, Security};
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
@@ -791,6 +819,7 @@ mod tests {
             status,
             location: location.map(Into::into),
             hsts: hsts.map(Into::into),
+            security: Security::default(),
         })
     }
     fn cert() -> Cert {
@@ -850,7 +879,20 @@ mod tests {
                     "https://x.org/",
                     ok(301, Some("https://www.x.org/"), Some("max-age=63072000")),
                 ),
-                ("https://www.x.org/", ok(200, None, None)),
+                (
+                    "https://www.x.org/",
+                    page(
+                        200,
+                        None,
+                        Security {
+                            csp: Some("default-src 'self'".into()),
+                            frame_options: Some("DENY".into()),
+                            content_type_options: Some("nosniff".into()),
+                            referrer_policy: Some("no-referrer".into()),
+                            ..Security::default()
+                        },
+                    ),
+                ),
             ],
         );
         let h = one(&net, "x.org", &Options::default(), &["x.org"]).await;
@@ -1061,6 +1103,121 @@ mod tests {
             "{v:?}"
         );
         assert!(!net.asked().iter().any(|a| a.contains("169.254")));
+    }
+
+    fn page(status: u16, location: Option<&str>, security: Security) -> Result<Response, String> {
+        Ok(Response {
+            status,
+            location: location.map(Into::into),
+            hsts: None,
+            security,
+        })
+    }
+
+    fn header_net(https: &[(&str, Result<Response, String>)]) -> Fake {
+        Fake::new(&[("x.org", Rtype::A, rec(&["93.184.215.14"]))], &[], https)
+    }
+
+    #[tokio::test]
+    async fn headers_come_from_the_page_the_https_chain_ends_on() {
+        let redirector = Security {
+            server: Some("redirector".into()),
+            ..Security::default()
+        };
+        let site = Security {
+            csp: Some("default-src 'self'".into()),
+            frame_options: Some("DENY".into()),
+            server: Some("nginx".into()),
+            cookies: vec![Cookie {
+                name: "sid".into(),
+                secure: true,
+                http_only: true,
+                same_site: Some("Lax".into()),
+            }],
+            ..Security::default()
+        };
+        // the plain-http answer carries a header too: it must not be read as the page's
+        let plain = Security {
+            powered_by: Some("PHP/7.4.3".into()),
+            ..Security::default()
+        };
+        let net = header_net(&[
+            ("http://x.org/", page(200, None, plain)),
+            ("https://x.org/", page(301, Some("/home"), redirector)),
+            ("https://x.org/home", page(200, None, site)),
+        ]);
+        let h = one(&net, "x.org", &Options::default(), &["x.org"]).await;
+        assert_eq!(get(&h, "web.CSP"), &vals(&["default-src 'self'"]));
+        assert_eq!(get(&h, "web.X-Frame-Options"), &vals(&["DENY"]));
+        assert_eq!(get(&h, "web.Server"), &vals(&["nginx"]));
+        assert_eq!(get(&h, "web.X-Powered-By"), &Fact::none());
+        assert_eq!(get(&h, "web.X-Content-Type-Options"), &Fact::none());
+        assert_eq!(
+            get(&h, "web.cookies"),
+            &vals(&["sid: Secure; HttpOnly; SameSite=Lax"])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_page_that_was_not_reached_is_never_a_missing_header() {
+        // the final page is an error page
+        let net = header_net(&[
+            ("http://x.org/", ok(200, None, None)),
+            ("https://x.org/", ok(503, None, None)),
+        ]);
+        let h = one(&net, "x.org", &Options::default(), &["x.org"]).await;
+        for k in headers::KEYS {
+            assert_eq!(
+                get(&h, k),
+                &Fact::Unchecked("the page answered 503".into()),
+                "{k}"
+            );
+        }
+        // the chain leaves the names checked
+        let net = header_net(&[
+            ("http://x.org/", ok(200, None, None)),
+            (
+                "https://x.org/",
+                ok(301, Some("https://other.example/"), None),
+            ),
+        ]);
+        let h = one(&net, "x.org", &Options::default(), &["x.org"]).await;
+        assert!(matches!(get(&h, "web.CSP"), Fact::Unchecked(_)));
+        assert!(matches!(get(&h, "web.cookies"), Fact::Unchecked(_)));
+        // a chain that loops
+        let net = header_net(&[
+            ("http://x.org/", ok(200, None, None)),
+            ("https://x.org/", ok(302, Some("/"), None)),
+        ]);
+        let h = one(&net, "x.org", &Options::default(), &["x.org"]).await;
+        assert!(matches!(get(&h, "web.CSP"), Fact::Unchecked(_)));
+        // a redirect from https to plain http is not a page to judge
+        let net = header_net(&[
+            ("http://x.org/", ok(200, None, None)),
+            ("https://x.org/", ok(302, Some("http://x.org/"), None)),
+        ]);
+        let h = one(&net, "x.org", &Options::default(), &["x.org"]).await;
+        assert_eq!(
+            get(&h, "web.CSP"),
+            &Fact::Unchecked("the page is served over plain http".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn no_https_server_means_no_headers_and_nothing_unknown() {
+        // port 443 refused: not a failure, nothing to find
+        let net = header_net(&[("http://x.org/", ok(200, None, None))]);
+        let h = one(&net, "x.org", &Options::default(), &["x.org"]).await;
+        for k in headers::KEYS {
+            assert_eq!(get(&h, k), &Fact::none(), "{k}");
+        }
+        // port 443 answers with something else: could not check
+        let net = header_net(&[
+            ("http://x.org/", ok(200, None, None)),
+            ("https://x.org/", Err("no answer within 10 s".into())),
+        ]);
+        let h = one(&net, "x.org", &Options::default(), &["x.org"]).await;
+        assert!(matches!(get(&h, "web.CSP"), Fact::Unchecked(_)));
     }
 
     #[tokio::test]

@@ -6,6 +6,7 @@ pub mod checks;
 pub mod collect;
 pub mod demo;
 pub mod diff;
+pub mod headers;
 pub mod live;
 pub mod mail;
 pub mod model;

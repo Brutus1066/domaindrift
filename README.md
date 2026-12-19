@@ -64,6 +64,9 @@ The baseline is one file in `%LOCALAPPDATA%\domaindrift` or `~/.local/state/doma
 | Mail | SPF, DMARC, MTA-STS, TLS-RPT, DKIM selectors you list | several SPF or DMARC records, `+all`, more than 10 SPF lookups through every `include`, no or report-only DMARC |
 | Certificate | issuer, names, key, validity, trust | not trusted by Mozilla's roots (wrong name, expired, missing intermediate), expiring in 30 or 14 days |
 | Web | the redirect chain from `http://` and `https://`, HSTS | `http://` that does not end on `https://`, no HSTS |
+| Headers and cookies | Content-Security-Policy, X-Frame-Options, X-Content-Type-Options, Referrer-Policy, Permissions-Policy, Server, X-Powered-By, and the name and flags of each cookie the page sets | no or weak Content-Security-Policy, a page that can be framed, no `nosniff`, no Referrer-Policy (information), a server that announces its version (information), cookies without `Secure` or `HttpOnly` |
+
+The headers are read from the page the `https://` chain ends on, with one `GET /` that is already made for the redirect check. A page that could not be reached (an error page, a redirect to another site) is shown as could not check, never as "header removed". Cookie values are dropped while the answer is read: only names and flags are kept, in the baseline and in reports. A header that was there and is gone, or a cookie that lost `Secure`, shows up as a change against your baseline.
 
 ## How it decides
 

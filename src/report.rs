@@ -179,7 +179,7 @@ pub fn print_facts(h: &Host, all: bool) {
             Fact::Values(v) => cut(&values(v), all),
             Fact::Unchecked(why) => format!("{YELLOW}could not check:{YELLOW:#} {}", cut(why, all)),
         };
-        println!("        {DIM}{:<16}{DIM:#} {shown}", model::short(k));
+        println!("        {DIM}{:<24}{DIM:#} {shown}", model::short(k));
     }
 }
 

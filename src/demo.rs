@@ -18,7 +18,15 @@ fn host(name: &str, facts: &[(&str, &[&str])]) -> Host {
 
 const ISSUER: &str = "C=US, O=Let's Encrypt, CN=R11";
 
-fn apex(mx2: &str, dmarc: &str, fp: &str, until: &str, spf: &str, lookups: &str) -> Host {
+fn apex(
+    mx2: &str,
+    dmarc: &str,
+    fp: &str,
+    until: &str,
+    spf: &str,
+    lookups: &str,
+    csp: &[&str],
+) -> Host {
     let mut h = host(
         "example.com",
         &[
@@ -62,6 +70,10 @@ fn apex(mx2: &str, dmarc: &str, fp: &str, until: &str, spf: &str, lookups: &str)
             ),
             ("web.https", &["https://example.com/ 200"]),
             ("web.HSTS", &["max-age=31536000; includeSubDomains"]),
+            ("web.CSP", csp),
+            ("web.X-Frame-Options", &["DENY"]),
+            ("web.X-Content-Type-Options", &["nosniff"]),
+            ("web.Referrer-Policy", &["strict-origin-when-cross-origin"]),
         ],
     );
     let second = mx2.split_whitespace().nth(1).unwrap_or_default();
@@ -102,6 +114,7 @@ pub fn snapshots() -> (Snapshot, Snapshot) {
                     "2026-12-28T08:14:02Z",
                     "v=spf1 mx include:_spf.mailhost.example -all",
                     "4",
+                    &["default-src 'self'; frame-ancestors 'none'"],
                 ),
             ),
             crate::diff::accept(None, &shop("example-shop.storefront-host.example: exists")),
@@ -117,6 +130,7 @@ pub fn snapshots() -> (Snapshot, Snapshot) {
                 "2027-03-07T08:14:02Z",
                 "v=spf1 mx include:_spf.mailhost.example include:bulk.example include:relay.example -all",
                 "12",
+                &[],
             ),
             shop("example-shop.storefront-host.example: does not exist"),
         ],
@@ -138,7 +152,7 @@ mod tests {
     #[test]
     fn the_demo_shows_each_kind_of_change() {
         let r = super::report();
-        assert_eq!(r.changes(), 8, "{:#?}", r.hosts[0].changes);
+        assert_eq!(r.changes(), 9, "{:#?}", r.hosts[0].changes);
         let apex = &r.hosts[0];
         assert!(
             apex.changes
@@ -151,7 +165,18 @@ mod tests {
                 .any(|c| matches!(c, Change::Added { key, .. } if key == "dns.MX"))
         );
         let ids: Vec<&str> = r.findings().map(|f| f.id).collect();
-        for want in ["dns.dangling-cname", "mail.spf-lookups", "mail.dmarc-none"] {
+        assert!(
+            apex.changes
+                .iter()
+                .any(|c| matches!(c, Change::Changed { key, new, .. } if key == "web.CSP" && new.is_empty())),
+            "a Content-Security-Policy that went away is a change"
+        );
+        for want in [
+            "dns.dangling-cname",
+            "mail.spf-lookups",
+            "mail.dmarc-none",
+            "web.no-csp",
+        ] {
             assert!(ids.contains(&want), "{want} missing from {ids:?}");
         }
         assert_eq!(r.count(Severity::High), 2);

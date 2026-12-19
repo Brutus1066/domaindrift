@@ -39,7 +39,8 @@ fn demo_text() {
         "renewed Certificate",
         "~ CHANGED Mail DMARC",
         "Points to example-shop.storefront-host.example, which does not exist",
-        "[!!] 8 CHANGES",
+        "~ CHANGED Web CSP",
+        "[!!] 9 CHANGES",
         "If they are yours: domaindrift accept",
     ] {
         assert!(t.contains(want), "{want} missing:\n{t}");

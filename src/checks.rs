@@ -1,6 +1,7 @@
 //! Problems in what a name looks like now, independent of any baseline. Every rule reads only
 //! facts, so the same rules judge a live check, a saved snapshot and the demo.
 
+use crate::headers;
 use crate::mail;
 use crate::model::Host;
 use serde::Serialize;
@@ -334,8 +335,138 @@ pub fn check(h: &Host, now: i64) -> Vec<Finding> {
             "Send Strict-Transport-Security: max-age=31536000 (and includeSubDomains when every subdomain has HTTPS).",
         ));
     }
+    if https_ok {
+        header_findings(h, &mut v);
+    }
     v.sort_by(|a, b| a.severity.cmp(&b.severity).then_with(|| a.id.cmp(b.id)));
     v
+}
+
+/// Names for a title: at most five, then how many more.
+fn list(names: &[&str]) -> String {
+    let shown: Vec<&str> = names.iter().copied().take(5).collect();
+    match names.len() - shown.len() {
+        0 => shown.join(", "),
+        more => format!("{} and {more} more", shown.join(", ")),
+    }
+}
+
+/// What the page's response headers and cookies say. Each rule needs the header fact to have
+/// been read: a page that could not be reached (could not check) is never judged.
+fn header_findings(h: &Host, v: &mut Vec<Finding>) {
+    let missing = |k: &str| h.get(k).is_some_and(<[String]>::is_empty);
+    let value = |k: &str| h.get(k).and_then(|x| x.first()).map(String::as_str);
+
+    if missing("web.CSP") {
+        v.push(f(
+            "web.no-csp",
+            Severity::Low,
+            "web.CSP",
+            "No Content-Security-Policy header",
+            "A policy tells the browser which sites may supply scripts to the page, which limits what injected script can do.",
+            "Send a Content-Security-Policy, such as default-src 'self', and widen it only for what the page needs.",
+        ));
+    } else if let Some(csp) = value("web.CSP") {
+        let weak = headers::csp_weaknesses(csp);
+        if !weak.is_empty() {
+            v.push(f(
+                "web.csp-weak",
+                Severity::Low,
+                "web.CSP",
+                "The Content-Security-Policy is weak",
+                format!("Injected script can still run: {}.", weak.join("; ")),
+                "Remove 'unsafe-inline' and 'unsafe-eval' (use nonces or hashes for the scripts you need) and name the sites scripts may come from.",
+            ));
+        }
+    }
+    if h.get("web.X-Frame-Options").is_some() && h.get("web.CSP").is_some() {
+        // judged only when both facts were read, so a missing read is not "unprotected"
+        if !headers::frame_protected(value("web.X-Frame-Options"), value("web.CSP")) {
+            v.push(f(
+                "web.no-frame-protection",
+                Severity::Low,
+                "web.X-Frame-Options",
+                "The page can be shown inside someone else's frame",
+                "Another site can frame this page invisibly and trick visitors into clicking on it (clickjacking).",
+                "Send X-Frame-Options: DENY (or SAMEORIGIN), or frame-ancestors in the Content-Security-Policy.",
+            ));
+        }
+    }
+    if missing("web.X-Content-Type-Options") {
+        v.push(f(
+            "web.no-nosniff",
+            Severity::Low,
+            "web.X-Content-Type-Options",
+            "No X-Content-Type-Options header",
+            "Without nosniff a browser may treat an uploaded or mislabeled file as a script.",
+            "Send X-Content-Type-Options: nosniff.",
+        ));
+    }
+    if missing("web.Referrer-Policy") {
+        v.push(f(
+            "web.no-referrer-policy",
+            Severity::Info,
+            "web.Referrer-Policy",
+            "No Referrer-Policy header",
+            "Browsers decide for themselves how much of a page's address is sent to the sites it links to.",
+            "Send Referrer-Policy: strict-origin-when-cross-origin (or stricter).",
+        ));
+    }
+    let told: Vec<(&str, &str)> = [
+        ("web.Server", "Server"),
+        ("web.X-Powered-By", "X-Powered-By"),
+    ]
+    .into_iter()
+    .filter_map(|(k, n)| {
+        value(k)
+            .filter(|s| headers::names_a_version(s))
+            .map(|s| (n, s))
+    })
+    .collect();
+    if !told.is_empty() {
+        let what: Vec<String> = told.iter().map(|(n, s)| format!("{n}: {s}")).collect();
+        v.push(f(
+            "web.version-disclosed",
+            Severity::Info,
+            "web.Server",
+            "The server announces its software version",
+            format!("{}. Anyone can look up the known flaws of exactly that version.", what.join(", ")),
+            "Hide the version (server_tokens off in nginx, ServerTokens Prod in Apache, expose_php = Off in PHP) and keep the software updated.",
+        ));
+    }
+
+    // Cookies: name and flags only.
+    let cookies = h.get("web.cookies").unwrap_or_default();
+    let without = |flag: &str| -> Vec<&str> {
+        cookies
+            .iter()
+            .filter_map(|c| c.split_once(": "))
+            .filter(|(_, flags)| !flags.split("; ").any(|x| x == flag))
+            .map(|(name, _)| name)
+            .collect()
+    };
+    let no_secure = without("Secure");
+    if !no_secure.is_empty() {
+        v.push(f(
+            "web.cookie-no-secure",
+            Severity::Medium,
+            "web.cookies",
+            format!("Cookies sent without Secure: {}", list(&no_secure)),
+            "A cookie without Secure is also sent over plain HTTP, where anyone on the network can read it.",
+            "Add the Secure flag to every cookie of an https site.",
+        ));
+    }
+    let no_http_only = without("HttpOnly");
+    if !no_http_only.is_empty() {
+        v.push(f(
+            "web.cookie-no-httponly",
+            Severity::Low,
+            "web.cookies",
+            format!("Cookies readable by scripts (no HttpOnly): {}", list(&no_http_only)),
+            "If one of these holds a session, script injected into the page can steal it. Cookies a page's own script must read are fine.",
+            "Add HttpOnly to session and login cookies.",
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -504,6 +635,162 @@ mod tests {
             ("tls.valid until", &[&at(-day)]),
         ]);
         assert_eq!(ids(&h), [("tls.untrusted", Severity::High)]);
+    }
+
+    /// A site over https with every header set and nothing wrong with its cookies.
+    fn secure_site() -> Vec<(&'static str, &'static [&'static str])> {
+        vec![
+            ("web.http", &["http://x.org/ 301 -> https://x.org/ 200"]),
+            ("web.https", &["https://x.org/ 200"]),
+            ("web.HSTS", &["max-age=31536000"]),
+            ("web.CSP", &["default-src 'self'"]),
+            ("web.X-Frame-Options", &["DENY"]),
+            ("web.X-Content-Type-Options", &["nosniff"]),
+            ("web.Referrer-Policy", &["no-referrer"]),
+            ("web.Permissions-Policy", &["camera=()"]),
+            ("web.Server", &["nginx"]),
+            ("web.X-Powered-By", &[]),
+            ("web.cookies", &["sid: Secure; HttpOnly; SameSite=Lax"]),
+        ]
+    }
+
+    fn with(changes: &[(&'static str, &'static [&'static str])]) -> Host {
+        let mut facts = secure_site();
+        for (k, v) in changes {
+            facts.retain(|(key, _)| key != k);
+            facts.push((k, v));
+        }
+        host(&facts)
+    }
+
+    #[test]
+    fn a_site_with_every_header_is_clean() {
+        assert_eq!(ids(&with(&[])), []);
+    }
+
+    #[test]
+    fn missing_headers() {
+        let h = with(&[
+            ("web.CSP", &[]),
+            ("web.X-Frame-Options", &[]),
+            ("web.X-Content-Type-Options", &[]),
+            ("web.Referrer-Policy", &[]),
+        ]);
+        assert_eq!(
+            ids(&h),
+            [
+                ("web.no-csp", Severity::Low),
+                ("web.no-frame-protection", Severity::Low),
+                ("web.no-nosniff", Severity::Low),
+                ("web.no-referrer-policy", Severity::Info),
+            ]
+        );
+        // frame-ancestors in the policy protects as well as X-Frame-Options
+        let h = with(&[
+            ("web.CSP", &["default-src 'self'; frame-ancestors 'none'"]),
+            ("web.X-Frame-Options", &[]),
+        ]);
+        assert_eq!(ids(&h), []);
+    }
+
+    #[test]
+    fn a_weak_policy_and_a_version_that_is_announced() {
+        let h = with(&[
+            (
+                "web.CSP",
+                &["script-src 'self' 'unsafe-inline'; frame-ancestors 'self'"],
+            ),
+            ("web.Server", &["nginx/1.18.0 (Ubuntu)"]),
+            ("web.X-Powered-By", &["PHP/7.4.3"]),
+        ]);
+        assert_eq!(
+            ids(&h),
+            [
+                ("web.csp-weak", Severity::Low),
+                ("web.version-disclosed", Severity::Info)
+            ]
+        );
+        let found = check(&h, 0);
+        let v = found
+            .iter()
+            .find(|f| f.id == "web.version-disclosed")
+            .unwrap();
+        assert!(v.why.contains("Server: nginx/1.18.0 (Ubuntu)"), "{}", v.why);
+        assert!(v.why.contains("X-Powered-By: PHP/7.4.3"), "{}", v.why);
+    }
+
+    #[test]
+    fn cookies_without_flags() {
+        let h = with(&[(
+            "web.cookies",
+            &[
+                "sid: Secure; HttpOnly",
+                "a: no flags",
+                "b: HttpOnly",
+                "c: Secure",
+            ],
+        )]);
+        let found = check(&h, 0);
+        let secure = found
+            .iter()
+            .find(|f| f.id == "web.cookie-no-secure")
+            .unwrap();
+        assert_eq!(secure.severity, Severity::Medium);
+        assert_eq!(secure.title, "Cookies sent without Secure: a, b");
+        let http = found
+            .iter()
+            .find(|f| f.id == "web.cookie-no-httponly")
+            .unwrap();
+        assert_eq!(
+            http.title,
+            "Cookies readable by scripts (no HttpOnly): a, c"
+        );
+        // many names are cut
+        let many: Vec<String> = (0..9).map(|i| format!("c{i}: no flags")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        let mut h = with(&[]);
+        h.set(
+            "web.cookies",
+            Fact::values(many.iter().map(|s| s.to_string()).collect()),
+        );
+        let found = check(&h, 0);
+        let t = &found
+            .iter()
+            .find(|f| f.id == "web.cookie-no-secure")
+            .unwrap()
+            .title;
+        assert!(t.ends_with("and 4 more"), "{t}");
+        // the findings never carry anything but names
+        assert!(!format!("{found:?}").contains("value"));
+    }
+
+    #[test]
+    fn a_page_that_was_not_reached_or_has_no_https_is_not_judged() {
+        let mut h = with(&[]);
+        for k in crate::headers::KEYS {
+            h.set(k, Fact::Unchecked("the page answered 503".into()));
+        }
+        assert_eq!(ids(&h), []);
+        // no HTTPS server at all
+        let h = host(&[
+            ("web.http", &["no HTTP (port 80 refused)"]),
+            ("web.https", &["no HTTPS (port 443 refused)"]),
+            ("web.HSTS", &[]),
+            ("web.CSP", &[]),
+            ("web.X-Frame-Options", &[]),
+            ("web.X-Content-Type-Options", &[]),
+            ("web.Referrer-Policy", &[]),
+        ]);
+        assert_eq!(ids(&h), []);
+        // a read of the framing header alone does not decide about framing
+        let h = with(&[]);
+        let mut h2 = h.clone();
+        h2.set("web.CSP", Fact::Unchecked("x".into()));
+        assert!(
+            !ids(&h2)
+                .iter()
+                .any(|(i, _)| *i == "web.no-frame-protection")
+        );
     }
 
     #[test]

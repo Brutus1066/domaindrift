@@ -64,12 +64,61 @@ pub struct Cert {
     pub protocol: String,
 }
 
+/// A cookie a server sets: its name and flags, never its value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cookie {
+    pub name: String,
+    pub secure: bool,
+    pub http_only: bool,
+    pub same_site: Option<String>,
+}
+
+impl Cookie {
+    /// How it is stored and shown: `name: Secure; HttpOnly; SameSite=Lax`, or `name: no flags`.
+    pub fn show(&self) -> String {
+        let mut flags: Vec<String> = Vec::new();
+        if self.secure {
+            flags.push("Secure".into());
+        }
+        if self.http_only {
+            flags.push("HttpOnly".into());
+        }
+        if let Some(s) = &self.same_site {
+            flags.push(format!("SameSite={s}"));
+        }
+        if flags.is_empty() {
+            format!("{}: no flags", self.name)
+        } else {
+            format!("{}: {}", self.name, flags.join("; "))
+        }
+    }
+}
+
+/// The response headers that say how a browser should treat the page. Each is the value as
+/// sent (cleaned of control characters and cut at `MAX_VALUE`), or None when it was not sent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Security {
+    /// Every Content-Security-Policy header, joined with ", " (browsers enforce them all).
+    pub csp: Option<String>,
+    pub frame_options: Option<String>,
+    pub content_type_options: Option<String>,
+    pub referrer_policy: Option<String>,
+    pub permissions_policy: Option<String>,
+    pub server: Option<String>,
+    pub powered_by: Option<String>,
+    pub cookies: Vec<Cookie>,
+}
+
+/// The longest header value kept.
+pub const MAX_VALUE: usize = 1024;
+
 /// The start of an HTTP response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Response {
     pub status: u16,
     pub location: Option<String>,
     pub hsts: Option<String>,
+    pub security: Security,
 }
 
 pub trait Net: Clone + Send + Sync + 'static {

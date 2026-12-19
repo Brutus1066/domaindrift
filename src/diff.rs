@@ -277,6 +277,77 @@ mod tests {
     }
 
     #[test]
+    fn a_header_that_goes_away_or_weakens_is_a_change() {
+        let old = host(&[
+            ("web.CSP", &["default-src 'self'"]),
+            ("web.X-Frame-Options", &["DENY"]),
+            ("web.X-Content-Type-Options", &["nosniff"]),
+            ("web.cookies", &["sid: Secure; HttpOnly"]),
+        ]);
+        let new = host(&[
+            ("web.CSP", &[]),
+            ("web.X-Frame-Options", &["SAMEORIGIN"]),
+            ("web.X-Content-Type-Options", &["nosniff"]),
+            ("web.cookies", &["sid: HttpOnly"]),
+        ]);
+        let c = compare(&old, &new);
+        assert_eq!(
+            c,
+            [
+                // one value to none is a change, as with HSTS
+                Change::Changed {
+                    key: "web.CSP".into(),
+                    old: s(&["default-src 'self'"]),
+                    new: s(&[])
+                },
+                Change::Changed {
+                    key: "web.X-Frame-Options".into(),
+                    old: s(&["DENY"]),
+                    new: s(&["SAMEORIGIN"])
+                },
+                Change::Changed {
+                    key: "web.cookies".into(),
+                    old: s(&["sid: Secure; HttpOnly"]),
+                    new: s(&["sid: HttpOnly"])
+                },
+            ]
+        );
+        assert!(c.iter().all(Change::counts));
+    }
+
+    #[test]
+    fn headers_not_read_this_time_are_neither_removed_nor_changed() {
+        let old = host(&[("web.CSP", &["default-src 'self'"])]);
+        let mut new = host(&[]);
+        new.set("web.CSP", Fact::Unchecked("the page answered 503".into()));
+        let c = compare(&old, &new);
+        assert!(matches!(c.as_slice(), [Change::Unchecked { .. }]), "{c:?}");
+        assert!(!c[0].counts());
+        // and accepting keeps what was known
+        assert_eq!(
+            accept(Some(&old), &new).get("web.CSP").unwrap(),
+            ["default-src 'self'"]
+        );
+    }
+
+    #[test]
+    fn a_baseline_from_before_headers_were_read_shows_what_is_now_sent() {
+        let old = host(&[("web.https", &["https://x.org/ 200"])]);
+        let new = host(&[
+            ("web.https", &["https://x.org/ 200"]),
+            ("web.CSP", &["default-src 'self'"]),
+            ("web.X-Powered-By", &[]),
+        ]);
+        assert_eq!(
+            compare(&old, &new),
+            [Change::Added {
+                key: "web.CSP".into(),
+                values: s(&["default-src 'self'"])
+            }]
+        );
+    }
+
+    #[test]
     fn identical_and_reordered_is_no_change() {
         let a = host(&[
             ("dns.MX", &["10 a.x.org", "20 b.x.org"]),

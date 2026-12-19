@@ -3,7 +3,7 @@
 //! GET that reads only the response headers.
 
 use crate::collect::hex;
-use crate::net::{Cert, Dns, Net, Response, Rtype};
+use crate::net::{Cert, Cookie, Dns, MAX_VALUE, Net, Response, Rtype, Security};
 use hickory_resolver::config::{NameServerConfig, ResolveHosts, ResolverConfig};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::net::{DnsError, NetError};
@@ -331,18 +331,96 @@ pub fn parse_head(buf: &[u8]) -> Result<Response, String> {
         status,
         location: None,
         hsts: None,
+        security: Security::default(),
     };
     for l in lines {
         if let Some((k, v)) = l.split_once(':') {
             let v = v.trim().to_string();
+            let s = &mut r.security;
             match k.trim().to_ascii_lowercase().as_str() {
                 "location" if r.location.is_none() => r.location = Some(v),
                 "strict-transport-security" if r.hsts.is_none() => r.hsts = Some(v),
+                "content-security-policy" => {
+                    let v = clean(&v);
+                    s.csp = Some(match s.csp.take() {
+                        Some(old) => clean(&format!("{old}, {v}")),
+                        None => v,
+                    });
+                }
+                "x-frame-options" if s.frame_options.is_none() => s.frame_options = Some(clean(&v)),
+                "x-content-type-options" if s.content_type_options.is_none() => {
+                    s.content_type_options = Some(clean(&v))
+                }
+                "referrer-policy" if s.referrer_policy.is_none() => {
+                    s.referrer_policy = Some(clean(&v))
+                }
+                "permissions-policy" if s.permissions_policy.is_none() => {
+                    s.permissions_policy = Some(clean(&v))
+                }
+                "server" if s.server.is_none() => s.server = Some(clean(&v)),
+                "x-powered-by" if s.powered_by.is_none() => s.powered_by = Some(clean(&v)),
+                "set-cookie" if s.cookies.len() < MAX_COOKIES => {
+                    if let Some(c) = parse_cookie(&v) {
+                        s.cookies.push(c);
+                    }
+                }
                 _ => {}
             }
         }
     }
     Ok(r)
+}
+
+/// Cookies read from one response.
+const MAX_COOKIES: usize = 32;
+
+/// A header value without control characters, cut at `MAX_VALUE` characters.
+fn clean(v: &str) -> String {
+    v.chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_VALUE)
+        .collect()
+}
+
+/// The name and flags of a `Set-Cookie` value. The value of the cookie is dropped here, so it
+/// can never reach a baseline, a report or the screen.
+pub fn parse_cookie(v: &str) -> Option<Cookie> {
+    let mut parts = v.split(';');
+    let (name, _value) = parts.next()?.split_once('=')?;
+    let name: String = name
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    if name.is_empty() {
+        return None;
+    }
+    let mut c = Cookie {
+        name,
+        secure: false,
+        http_only: false,
+        same_site: None,
+    };
+    for a in parts {
+        let a = a.trim();
+        let (k, val) = a.split_once('=').unwrap_or((a, ""));
+        match k.trim().to_ascii_lowercase().as_str() {
+            "secure" => c.secure = true,
+            "httponly" => c.http_only = true,
+            "samesite" => {
+                let v = val.trim().to_ascii_lowercase();
+                c.same_site = match v.as_str() {
+                    "strict" => Some("Strict".into()),
+                    "lax" => Some("Lax".into()),
+                    "none" => Some("None".into()),
+                    _ => None,
+                };
+            }
+            _ => {}
+        }
+    }
+    Some(c)
 }
 
 /// Facts of a certificate: fingerprint, names, issuer, key, validity.
@@ -501,6 +579,73 @@ mod tests {
         assert!(parse_head(b"SSH-2.0-OpenSSH_9.6\r\n").is_err());
         assert!(parse_head(b"HTTP/1.1 999 x\r\n\r\n").is_err());
         assert_eq!(parse_head(b"HTTP/1.0 200 OK\r\n").unwrap().status, 200);
+    }
+
+    #[test]
+    fn security_headers_and_cookies() {
+        let r = parse_head(
+            b"HTTP/1.1 200 OK\r\nContent-Security-Policy: default-src 'self'\r\nCONTENT-SECURITY-POLICY: img-src *\r\nX-Frame-Options: DENY\r\nX-Frame-Options: SAMEORIGIN\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nPermissions-Policy: camera=()\r\nServer: nginx/1.18.0\r\nX-Powered-By: PHP/7.4.3\r\nSet-Cookie: sid=SECRETVALUE; Path=/; Secure; HttpOnly; SameSite=Lax\r\nset-cookie: t=1\r\n\r\nbody",
+        )
+        .unwrap();
+        let s = r.security;
+        assert_eq!(s.csp.as_deref(), Some("default-src 'self', img-src *"));
+        assert_eq!(
+            s.frame_options.as_deref(),
+            Some("DENY"),
+            "the first one counts"
+        );
+        assert_eq!(s.content_type_options.as_deref(), Some("nosniff"));
+        assert_eq!(s.referrer_policy.as_deref(), Some("no-referrer"));
+        assert_eq!(s.permissions_policy.as_deref(), Some("camera=()"));
+        assert_eq!(s.server.as_deref(), Some("nginx/1.18.0"));
+        assert_eq!(s.powered_by.as_deref(), Some("PHP/7.4.3"));
+        let shown: Vec<String> = s.cookies.iter().map(Cookie::show).collect();
+        assert_eq!(
+            shown,
+            ["sid: Secure; HttpOnly; SameSite=Lax", "t: no flags"]
+        );
+        assert!(
+            !format!("{s:?}").contains("SECRETVALUE"),
+            "a cookie's value is dropped while parsing"
+        );
+        // nothing sent: nothing recorded
+        let r = parse_head(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+        assert_eq!(r.security, Security::default());
+    }
+
+    #[test]
+    fn cookies_flags_in_any_case_and_odd_input() {
+        let c = parse_cookie("A=b; SECURE; httponly; SameSite=STRICT; Max-Age=5").unwrap();
+        assert_eq!(c.show(), "A: Secure; HttpOnly; SameSite=Strict");
+        assert_eq!(parse_cookie("A=b; SameSite=bogus").unwrap().same_site, None);
+        assert_eq!(
+            parse_cookie("A=b; SameSite=None; Secure").unwrap().show(),
+            "A: Secure; SameSite=None"
+        );
+        assert_eq!(parse_cookie("no-equals-sign"), None);
+        assert_eq!(parse_cookie("=value"), None);
+        assert_eq!(parse_cookie(""), None);
+    }
+
+    #[test]
+    fn header_values_are_cleaned_and_cut() {
+        let long = "a".repeat(5000);
+        let raw = format!(
+            "HTTP/1.1 200 OK\r\nServer: ng\x1b[31minx\x07\r\nContent-Security-Policy: {long}\r\n\r\n"
+        );
+        let r = parse_head(raw.as_bytes()).unwrap();
+        assert_eq!(r.security.server.as_deref(), Some("ng[31minx"));
+        assert_eq!(r.security.csp.unwrap().chars().count(), MAX_VALUE);
+        // at most MAX_COOKIES cookies are read
+        let mut raw = String::from("HTTP/1.1 200 OK\r\n");
+        for i in 0..100 {
+            raw.push_str(&format!("Set-Cookie: c{i}=1\r\n"));
+        }
+        raw.push_str("\r\n");
+        assert_eq!(
+            parse_head(raw.as_bytes()).unwrap().security.cookies.len(),
+            MAX_COOKIES
+        );
     }
 
     #[test]

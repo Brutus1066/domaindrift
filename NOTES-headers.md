@@ -1,8 +1,6 @@
 # Header and cookie checks: notes for whoever works on this next
 
-Branch `headers-check`. Gitea only (K3rm1t/domaindrift). Not on GitHub, not released, not on
-crates.io. A solo job of the terminal Claude with the owner; no one else has touched it.
-When this becomes a collaboration, start here.
+Released in domaindrift 0.2.0.
 
 ## What it does
 
@@ -55,13 +53,16 @@ baseline and diff code handles "a header went away" with no new diff logic.
 - Left out on purpose: SameSite findings (browsers default to Lax), Permissions-Policy findings
   (too much noise), COOP/COEP/CORP, reading headers from other paths than `/`.
 
-## Stage 2 of the suite plan (branch `core-0.2`, 2026-12-19)
+## Shared code
 
-Moved onto `kindware-core` (private Gitea repo, git dependency on a fixed rev): the Severity type and the exit-code contract (0 clean, 1 findings at --fail-on, 2 could not check/run, 3 changed but fine). This is a breaking change of the exit codes; see CHANGELOG. NOT done on purpose: the shared flags (`--jsonl --baseline ...`): domaindrift's `--baseline` means its snapshot file, a different thing from the core's finding-id list, and `--json` writes one document. Next: fold webdossier's header logic into the same collector (see SUITE-PLAN-kindware-tools.md).
+The Severity type, the exit codes (0 clean, 1 findings at --fail-on, 2 could not check or run,
+3 changed but fine) and the header rules come from the `kindware-core` crate. The shared flags
+(`--jsonl --baseline ...`) are left out on purpose: domaindrift's `--baseline` means its snapshot
+file, a different thing from the core's list of finding ids, and `--json` writes one document.
 
 ## Checks run
 
-`cargo test` (57 tests, all passing), `cargo clippy --all-targets -- -D warnings`, and a live
+`cargo test`, `cargo clippy --all-targets -- -D warnings`, and a live
 `check` of the owner's own names with a throw-away data folder. `cargo fmt` is a convention
 in this repo (unlike fuzztally).
 

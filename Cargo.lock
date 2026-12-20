@@ -837,8 +837,9 @@ dependencies = [
 
 [[package]]
 name = "kindware-core"
-version = "0.1.2"
-source = "git+ssh://git@ssh-git.lazyfrog.io/k3rm1t/kindware-core.git?rev=72c2fe6503b43cc66606844cfa3cb3b1426770ca#72c2fe6503b43cc66606844cfa3cb3b1426770ca"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4f0cc62a027b3c9a455c40bf2707da12e13bf6b6944fe7798f21c6e8aeaa4a62"
 dependencies = [
  "clap",
  "serde",

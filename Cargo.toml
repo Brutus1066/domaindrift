@@ -1,6 +1,6 @@
 [package]
 name = "domaindrift"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Watch your own domains and see what changed: DNS records, SPF/DMARC/MTA-STS, the TLS certificate and redirects, compared with a baseline you accept. Read-only."

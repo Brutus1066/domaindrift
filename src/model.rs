@@ -35,6 +35,32 @@ impl Fact {
     }
 }
 
+/// A value without the parts that are new on every visit and say nothing about the site: what
+/// follows `?` in an address (a sign-in page puts a fresh token there) and the nonce in a
+/// Content-Security-Policy. Otherwise every check would find a change, and a token would be
+/// kept in the baseline and shown in reports.
+pub fn steady(key: &str, value: &str) -> String {
+    fn word(w: &str) -> String {
+        if let Some(rest) = w.strip_prefix("'nonce-") {
+            let after = rest.find('\'').map_or("", |i| &rest[i + 1..]);
+            return format!("'nonce-...'{after}");
+        }
+        match w.split_once('?') {
+            Some((address, query)) if !query.is_empty() && query != "..." => {
+                format!("{address}?...")
+            }
+            _ => w.to_string(),
+        }
+    }
+    let words = |s: &str| s.split(' ').map(word).collect::<Vec<_>>().join(" ");
+    match key {
+        "web.http" | "web.https" => words(value),
+        // `;` ends a directive, so it is never part of an address here
+        "web.CSP" => value.split(';').map(words).collect::<Vec<_>>().join(";"),
+        _ => value.to_string(),
+    }
+}
+
 /// The area a fact belongs to: its key's prefix, such as `dns` in `dns.MX`.
 pub fn area(key: &str) -> &str {
     key.split('.').next().unwrap_or(key)
@@ -77,6 +103,10 @@ impl Host {
         self.facts.get(key).and_then(Fact::ok)
     }
     pub fn set(&mut self, key: &str, f: Fact) {
+        let f = match f {
+            Fact::Values(v) => Fact::Values(v.iter().map(|v| steady(key, v)).collect()),
+            f => f,
+        };
         self.facts.insert(key.to_string(), f);
     }
 }
@@ -169,5 +199,26 @@ mod tests {
         assert_eq!(back, s);
         assert_eq!(area("dns.A"), "dns");
         assert_eq!(short("mail.SPF lookups"), "SPF lookups");
+    }
+
+    #[test]
+    fn parts_that_differ_on_every_visit_are_left_out() {
+        for (key, v, want) in [
+            (
+                "web.https",
+                "https://x.org/ 302 -> https://login.example/in?kid=1&meta=tok (outside the names checked, not followed)",
+                "https://x.org/ 302 -> https://login.example/in?... (outside the names checked, not followed)",
+            ),
+            ("web.http", "http://x.org/ 200", "http://x.org/ 200"),
+            (
+                "web.CSP",
+                "script-src 'nonce-aB3/+=' 'self'; report-uri https://r.example/c?m=tok;default-src 'none'",
+                "script-src 'nonce-...' 'self'; report-uri https://r.example/c?...;default-src 'none'",
+            ),
+            ("dns.TXT", "what? yes?no", "what? yes?no"),
+        ] {
+            assert_eq!(steady(key, v), want);
+            assert_eq!(steady(key, want), want, "a second time changes nothing");
+        }
     }
 }

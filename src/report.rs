@@ -58,6 +58,22 @@ fn cut(s: &str, all: bool) -> String {
     }
 }
 
+/// Two long values that differ only past the cut would look the same, so both are shown from
+/// shortly before the first difference.
+fn cut_pair(old: &str, new: &str, all: bool) -> (String, String) {
+    let (o, n) = (cut(old, all), cut(new, all));
+    if all || o != n || old == new {
+        return (o, n);
+    }
+    let same = old.chars().zip(new.chars()).take_while(|(a, b)| a == b);
+    let skip = same.count().saturating_sub(20);
+    let from = |s: &str| {
+        let rest: String = s.chars().skip(skip).collect();
+        cut(&format!("...{rest}"), false)
+    };
+    (from(old), from(new))
+}
+
 /// "DNS MX", "Mail SPF lookups", "Certificate valid until".
 pub fn fact_label(key: &str) -> String {
     format!(
@@ -99,12 +115,15 @@ fn change_line(c: &Change, all: bool) -> (Style, &'static str, String, String) {
         Change::Removed { key, values: v } => {
             (RED, "- GONE   ", fact_label(key), cut(&values(v), all))
         }
-        Change::Changed { key, old, new } => (
-            YELLOW,
-            "~ CHANGED",
-            fact_label(key),
-            format!("{}  ->  {}", cut(&values(old), all), cut(&values(new), all)),
-        ),
+        Change::Changed { key, old, new } => {
+            let (o, n) = cut_pair(&values(old), &values(new), all);
+            (
+                YELLOW,
+                "~ CHANGED",
+                fact_label(key),
+                format!("{o}  ->  {n}"),
+            )
+        }
         Change::Renewed {
             old_until,
             new_until,
@@ -204,8 +223,9 @@ fn print_host(h: &HostReport, all: bool) {
             // Too long for one line: what it was, then what it is.
             Change::Changed { old, new, .. } if text.chars().count() > TWO_LINES => {
                 println!("    {st}{tag}{st:#} {label}");
-                println!("        {DIM}was{DIM:#} {}", cut(&values(old), all));
-                println!("        {BOLD}now{BOLD:#} {}", cut(&values(new), all));
+                let (o, n) = cut_pair(&values(old), &values(new), all);
+                println!("        {DIM}was{DIM:#} {o}");
+                println!("        {BOLD}now{BOLD:#} {n}");
             }
             _ => println!("    {st}{tag}{st:#} {label:<22} {text}"),
         }
@@ -351,6 +371,10 @@ mod tests {
         assert_eq!(fact_label("tls.valid until"), "Certificate valid until");
         assert_eq!(wrap("a b c", 3), ["a b", "c"]);
         assert_eq!(cut(&"x".repeat(200), false).chars().count(), SHORT);
+        let long = "x".repeat(200);
+        let (o, n) = cut_pair(&format!("{long}old"), &format!("{long}new"), false);
+        assert!(o.ends_with("xold") && n.ends_with("xnew") && o.starts_with("..."));
+        assert_eq!(cut_pair("a", "b", false), ("a".into(), "b".into()));
         assert_eq!(when("2026-12-13T08:30:00Z"), "2026-12-13 08:30 UTC");
     }
 }

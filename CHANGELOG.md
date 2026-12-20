@@ -1,18 +1,16 @@
 # Changelog
 
-## Unreleased (header and cookie checks; Kindware exit codes. Branch `core-0.2`)
+## 0.2.0
 
-- **Breaking: the exit codes follow the contract every Kindware tool will use.** `0` nothing to report. `1` findings at `--fail-on` (default `high`) or worse (was `2`). `2` something could not be checked, or the run failed (was `3` for "could not check" and `1` for errors). `3` something changed since the baseline but nothing is wrong (was `2`). A script that alerts on "anything but 0" keeps working; one that tests for a specific code must change. Use version 0.2.0 for the release.
-- Severity is the shared `kindware_core::Severity` (`info < low < medium < high`). JSON reports are unchanged (`"high"`, `"low"`...).
-- `Report::core_findings()` gives every finding as a `kindware_core::Finding` about its name, for tools that combine several Kindware tools.
-
-- Reads the response headers that say how a browser treats the page: Content-Security-Policy, X-Frame-Options, X-Content-Type-Options, Referrer-Policy, Permissions-Policy, plus Server and X-Powered-By, and the name and flags (Secure, HttpOnly, SameSite) of each cookie. Cookie values are never kept.
-- They are facts like the rest: one that goes away or weakens is a change against the baseline.
-- New findings: `web.no-csp`, `web.csp-weak`, `web.no-frame-protection`, `web.no-nosniff`, `web.no-referrer-policy`, `web.version-disclosed`, `web.cookie-no-secure`, `web.cookie-no-httponly`.
-- No new requests: the headers come from the `GET /` already made for the redirect check. A page that was not reached is "could not check".
-- An existing baseline has none of these facts yet, so the first check after upgrading shows the headers that are now sent as new. Run `domaindrift accept` once to take them in.
-- `show` and the first-check listing use a wider label column.
-- The demo gained a Content-Security-Policy that went away (9 changes now, not 8).
+- **Breaking: new exit codes, the same in every Kindware tool.** `0` nothing to report. `1` findings at `--fail-on` (default `high`) or worse (was `2`). `2` something could not be checked, or the run failed (was `3` for "could not check" and `1` for errors). `3` something changed since the baseline but nothing is wrong (was `2`). A script that alerts on "anything but 0" keeps working; one that tests for a specific code must change.
+- **Reads the headers and cookies of the page:** Content-Security-Policy, X-Frame-Options, X-Content-Type-Options, Referrer-Policy, Permissions-Policy, Server, X-Powered-By, and the name and flags of each cookie, never its value. One that goes away or weakens is a change. New findings: `web.no-csp`, `web.csp-weak`, `web.no-frame-protection`, `web.no-nosniff`, `web.no-referrer-policy`, `web.version-disclosed`, `web.cookie-no-secure`, `web.cookie-no-httponly`. No new requests: they come from the `GET /` already made.
+- **Fixed: a name behind a sign-in page changed on every check.** Such a page (Cloudflare Access, OAuth) puts a fresh token in the address, and 0.1.0 kept the whole address in the baseline and in reports. What follows `?` is no longer kept; the first check with 0.2.0 removes it from an existing baseline. Such a token is short-lived, but you may want to delete old report files.
+- Fixed: a timeout or DNS failure halfway through a redirect was shown as a change. It is "could not check" now.
+- A name that leads to another site, or whose front page answers 401, 403 or 404 (as many API hosts do), has no page to judge. That is a lasting state and not "could not check", so a scheduled run can end with `0`.
+- The nonce in a Content-Security-Policy, new in every answer, is not a change.
+- A change far into a long value is shown from where it starts.
+- `Report::core_findings()` gives every finding as a `kindware_core::Finding`, for tools that combine several Kindware tools. JSON reports keep their form.
+- After upgrading, the first check shows the headers that are sent now as new. `domaindrift accept` takes them in.
 
 ## 0.1.0 (2026-12-13)
 

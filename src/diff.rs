@@ -1,5 +1,6 @@
 //! What changed since the accepted baseline.
 
+use crate::headers;
 use crate::model::{self, Fact, Host, KNOWN_ADDRESSES};
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -42,7 +43,7 @@ impl Change {
             Change::Renewed { .. } => "tls.certificate",
         }
     }
-    /// Counts as a change (exit code 2): everything but a renewal and "could not check".
+    /// Counts as a change (exit code 3): everything but a renewal and "could not check".
     pub fn counts(&self) -> bool {
         !matches!(self, Change::Renewed { .. } | Change::Unchecked { .. })
     }
@@ -139,6 +140,9 @@ pub fn compare(old: &Host, new: &Host) -> Vec<Change> {
                     });
                 }
             }
+            // The page moved to another site or is gone: the redirect says so, once.
+            (Some(Fact::Values(_)), None)
+                if headers::KEYS.contains(&key.as_str()) && new.get("web.https").is_some() => {}
             (Some(Fact::Values(ov)), None) => {
                 if name_unknown || unchecked_areas.contains(model::area(key)) {
                     out.push(Change::Unchecked {
@@ -511,6 +515,24 @@ mod tests {
             "{d:?}"
         );
         assert_eq!(d.len(), 2);
+    }
+
+    #[test]
+    fn a_page_that_moved_to_another_site_is_one_change() {
+        let old = host(&[
+            ("web.https", &["https://x.org/ 200"]),
+            ("web.CSP", &["default-src 'self'"]),
+            ("web.Server", &["nginx"]),
+        ]);
+        let new = host(&[(
+            "web.https",
+            &["https://x.org/ 302 -> https://y.example/ (outside)"],
+        )]);
+        let c = compare(&old, &new);
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert_eq!(c[0].key(), "web.https");
+        // once accepted, nothing is left to report
+        assert_eq!(compare(&accept(Some(&old), &new), &new), []);
     }
 
     #[test]

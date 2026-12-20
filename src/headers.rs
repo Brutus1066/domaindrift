@@ -28,6 +28,9 @@ pub enum Page {
     NoHttps,
     /// The headers of the page the https:// chain ends on.
     Seen(Security),
+    /// The name has no page of its own: it leads to another site, or answers "not found" or
+    /// "not allowed". A lasting state, not a failed check.
+    NotHere,
     /// That page was not reached, for this reason.
     Unknown(String),
 }
@@ -37,6 +40,7 @@ pub enum Page {
 pub fn set_facts(h: &mut Host, page: &Page) {
     let one = |v: &Option<String>| Fact::values(v.iter().cloned().collect());
     let facts: [Fact; 8] = match page {
+        Page::NotHere => return,
         Page::NoHttps => std::array::from_fn(|_| Fact::none()),
         Page::Unknown(why) => std::array::from_fn(|_| Fact::Unchecked(why.clone())),
         Page::Seen(s) => [

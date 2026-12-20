@@ -39,7 +39,7 @@ pub fn load(path: &Path) -> Result<Option<Snapshot>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
     };
-    let s: Snapshot = serde_json::from_str(&text).map_err(|e| {
+    let mut s: Snapshot = serde_json::from_str(&text).map_err(|e| {
         format!(
             "{} is damaged ({e}); move it away to start a new baseline",
             path.display()
@@ -51,6 +51,12 @@ pub fn load(path: &Path) -> Result<Option<Snapshot>, String> {
             path.display(),
             s.schema
         ));
+    }
+    // 0.1.0 kept whole addresses, also when a sign-in page had put a token in them
+    for h in &mut s.hosts {
+        for (k, f) in std::mem::take(&mut h.facts) {
+            h.set(&k, f);
+        }
     }
     Ok(Some(s))
 }
@@ -81,6 +87,14 @@ mod tests {
         let s = Snapshot::new("2026-12-13T00:00:00Z".into(), vec![Host::new("x.org")]);
         save(&p, &s).unwrap();
         assert_eq!(load(&p).unwrap(), Some(s));
+        let old = r#"{"schema":1,"tool":"domaindrift","version":"0.1.0","collected_at":"x","hosts":[{"name":"x.org","facts":{"web.https":{"values":["https://x.org/ 302 -> https://l.example/?t=secret (outside)"]}}}]}"#;
+        std::fs::write(&p, old).unwrap();
+        let host = &load(&p).unwrap().unwrap().hosts[0];
+        let got = host.get("web.https").unwrap();
+        assert_eq!(
+            got,
+            ["https://x.org/ 302 -> https://l.example/?... (outside)"]
+        );
         std::fs::write(&p, "{ half").unwrap();
         assert!(load(&p).unwrap_err().contains("damaged"));
         std::fs::write(

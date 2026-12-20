@@ -606,6 +606,10 @@ async fn follow<N: Net>(
         } else {
             match addresses(net, &url.host, opts).await {
                 Ok(a) => a,
+                // DNS gave no answer: where this leads is not known now
+                Err(e) if e.starts_with("DNS: ") => {
+                    return unknown(&url, &e, hsts);
+                }
                 Err(e) => {
                     steps.push(format!("{} ({e})", url.show()));
                     break;
@@ -643,6 +647,9 @@ async fn follow<N: Net>(
                     }
                 };
             }
+            if !is_refused(&last) {
+                return unknown(&url, &last, hsts);
+            }
             steps.push(format!("{} ({last})", url.show()));
             break;
         };
@@ -652,7 +659,10 @@ async fn follow<N: Net>(
         steps.push(format!("{} {}", url.show(), r.status));
         if !(300..400).contains(&r.status) {
             page = if !url.https {
-                Page::Unknown("the page is served over plain http".into())
+                // the rule about redirects says so
+                Page::NotHere
+            } else if (400..500).contains(&r.status) && !matches!(r.status, 408 | 429) {
+                Page::NotHere
             } else if r.status >= 400 {
                 Page::Unknown(format!("the page answered {}", r.status))
             } else {
@@ -663,7 +673,10 @@ async fn follow<N: Net>(
         let Some(next) = r.location.as_deref().and_then(|l| resolve(&url, l)) else {
             steps.push(format!(
                 "(Location {} not followed)",
-                r.location.as_deref().unwrap_or("missing")
+                r.location
+                    .as_deref()
+                    .and_then(|l| l.split_whitespace().next())
+                    .unwrap_or("missing")
             ));
             break;
         };
@@ -672,6 +685,7 @@ async fn follow<N: Net>(
                 "{} (outside the names checked, not followed)",
                 next.show()
             ));
+            page = Page::NotHere;
             break;
         }
         if hop == MAX_REDIRECTS {
@@ -687,6 +701,18 @@ async fn follow<N: Net>(
         chain: Fact::one(steps.join(" -> ")),
         hsts,
         page,
+    }
+}
+
+/// A failure on the way is not a fact about the site: it would look like a change now and
+/// like another one when it works again.
+fn unknown(at: &Url, why: &str, hsts: Option<Option<String>>) -> Followed {
+    let at = crate::model::steady("web.https", &at.show());
+    let why = format!("{at}: {why}");
+    Followed {
+        chain: Fact::Unchecked(why.clone()),
+        hsts,
+        page: Page::Unknown(why),
     }
 }
 
@@ -1173,7 +1199,30 @@ mod tests {
                 "{k}"
             );
         }
-        // the chain leaves the names checked
+        // a step on the way that failed is unknown, not a new place it leads to
+        let net = header_net(&[
+            ("http://x.org/", ok(200, None, None)),
+            ("https://x.org/", ok(301, Some("/a?t=secret"), None)),
+            (
+                "https://x.org/a?t=secret",
+                Err("no answer within 10 s".into()),
+            ),
+        ]);
+        let h = one(&net, "x.org", &Options::default(), &["x.org"]).await;
+        let why = Fact::Unchecked("https://x.org/a?...: no answer within 10 s".into());
+        assert_eq!(get(&h, "web.https"), &why);
+        assert_eq!(get(&h, "web.CSP"), &why);
+        // a chain that leaves the names checked, and a name without a page, are lasting states:
+        // nothing to judge, and nothing that could not be checked
+        for status in [401, 403, 404] {
+            let net = header_net(&[
+                ("http://x.org/", ok(200, None, None)),
+                ("https://x.org/", ok(status, None, None)),
+            ]);
+            let h = one(&net, "x.org", &Options::default(), &["x.org"]).await;
+            assert!(!h.facts.values().any(|f| matches!(f, Fact::Unchecked(_))));
+            assert!(!h.facts.contains_key("web.CSP"));
+        }
         let net = header_net(&[
             ("http://x.org/", ok(200, None, None)),
             (
@@ -1182,8 +1231,8 @@ mod tests {
             ),
         ]);
         let h = one(&net, "x.org", &Options::default(), &["x.org"]).await;
-        assert!(matches!(get(&h, "web.CSP"), Fact::Unchecked(_)));
-        assert!(matches!(get(&h, "web.cookies"), Fact::Unchecked(_)));
+        assert!(!h.facts.contains_key("web.CSP") && !h.facts.contains_key("web.cookies"));
+        assert!(!h.facts.values().any(|f| matches!(f, Fact::Unchecked(_))));
         // a chain that loops
         let net = header_net(&[
             ("http://x.org/", ok(200, None, None)),
@@ -1197,10 +1246,7 @@ mod tests {
             ("https://x.org/", ok(302, Some("http://x.org/"), None)),
         ]);
         let h = one(&net, "x.org", &Options::default(), &["x.org"]).await;
-        assert_eq!(
-            get(&h, "web.CSP"),
-            &Fact::Unchecked("the page is served over plain http".into())
-        );
+        assert!(!h.facts.contains_key("web.CSP"));
     }
 
     #[tokio::test]

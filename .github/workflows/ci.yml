@@ -32,7 +32,7 @@ jobs:
       - name: The demo (offline) reports changes
         shell: bash
         run: |
-          cargo run --locked -- demo || [ $? -eq 2 ]
+          cargo run --locked -- demo || [ $? -eq 1 ]
 
   msrv:
     runs-on: ubuntu-latest

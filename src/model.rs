@@ -72,6 +72,7 @@ pub fn area_label(a: &str) -> &'static str {
         "dns" => "DNS",
         "mail" => "Mail",
         "tls" => "Certificate",
+        "reg" => "Registration",
         "web" => "Web",
         _ => "Other",
     }
@@ -94,10 +95,7 @@ pub struct Host {
 
 impl Host {
     pub fn new(name: &str) -> Host {
-        Host {
-            name: name.to_string(),
-            ..Host::default()
-        }
+        Host { name: name.to_string(), ..Host::default() }
     }
     pub fn get(&self, key: &str) -> Option<&[String]> {
         self.facts.get(key).and_then(Fact::ok)
@@ -123,13 +121,7 @@ pub struct Snapshot {
 
 impl Snapshot {
     pub fn new(collected_at: String, hosts: Vec<Host>) -> Snapshot {
-        Snapshot {
-            schema: SCHEMA,
-            tool: "domaindrift".into(),
-            version: env!("CARGO_PKG_VERSION").into(),
-            collected_at,
-            hosts,
-        }
+        Snapshot { schema: SCHEMA, tool: "domaindrift".into(), version: env!("CARGO_PKG_VERSION").into(), collected_at, hosts }
     }
     pub fn host(&self, name: &str) -> Option<&Host> {
         self.hosts.iter().find(|h| h.name == name)
@@ -139,6 +131,18 @@ impl Snapshot {
 /// How many accepted addresses are remembered per name.
 pub const KNOWN_ADDRESSES: usize = 64;
 
+/// A name as people give it: also as a web address, and with letters such as `ü`.
+pub fn name_from(input: &str) -> Result<String, String> {
+    let rest = input.trim();
+    let rest = rest.split_once("://").map_or(rest, |(_, r)| r);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.rsplit_once(':').filter(|(_, port)| port.parse::<u16>().is_ok()).map_or(host, |(h, _)| h);
+    if host.is_ascii() {
+        return normalize_name(host);
+    }
+    normalize_name(&idna::domain_to_ascii(host).map_err(|_| format!("`{input}` is not a host name"))?)
+}
+
 /// Lower-case, without the final dot, and checked for the characters a host name may have.
 pub fn normalize_name(s: &str) -> Result<String, String> {
     let n = s.trim().trim_end_matches('.').to_ascii_lowercase();
@@ -147,19 +151,14 @@ pub fn normalize_name(s: &str) -> Result<String, String> {
         && n.split('.').all(|l| {
             !l.is_empty()
                 && l.len() <= 63
-                && l.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
                 && !l.starts_with('-')
                 && !l.ends_with('-')
         });
     if !ok {
-        return Err(format!(
-            "`{s}` is not a host name (use punycode, such as xn--..., for international names)"
-        ));
+        return Err(format!("`{s}` is not a host name"));
     }
-    if n.parse::<std::net::IpAddr>().is_ok()
-        || n.split('.').all(|l| l.chars().all(|c| c.is_ascii_digit()))
-    {
+    if n.parse::<std::net::IpAddr>().is_ok() || n.split('.').all(|l| l.chars().all(|c| c.is_ascii_digit())) {
         return Err(format!("`{s}` is an address: give a name"));
     }
     Ok(n)
@@ -171,24 +170,29 @@ mod tests {
 
     #[test]
     fn names() {
-        assert_eq!(
-            normalize_name("WWW.Example.COM.").unwrap(),
-            "www.example.com"
-        );
+        assert_eq!(normalize_name("WWW.Example.COM.").unwrap(), "www.example.com");
         assert!(normalize_name("1.2.3.4").is_err());
         assert!(normalize_name("bad name.com").is_err());
         assert!(normalize_name("-x.com").is_err());
         assert!(normalize_name("").is_err());
         assert_eq!(normalize_name("_dmarc.x.org").unwrap(), "_dmarc.x.org");
+        for (given, name) in [
+            ("https://WWW.x.org:8443/a?b#c", "www.x.org"),
+            ("x.org/", "x.org"),
+            ("Bücher.example", "xn--bcher-kva.example"),
+            ("x.org.", "x.org"),
+        ] {
+            assert_eq!(name_from(given).unwrap(), name);
+        }
+        for bad in ["https://", "[::1]", "http://10.0.0.1/", "a b", "ü ü.de"] {
+            assert!(name_from(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
     fn facts_round_trip_and_sort() {
         let mut h = Host::new("x.org");
-        h.set(
-            "dns.A",
-            Fact::values(vec!["2.2.2.2".into(), "1.1.1.1".into(), "1.1.1.1".into()]),
-        );
+        h.set("dns.A", Fact::values(vec!["2.2.2.2".into(), "1.1.1.1".into(), "1.1.1.1".into()]));
         h.set("tls.certificate", Fact::Unchecked("timeout".into()));
         assert_eq!(h.get("dns.A").unwrap(), ["1.1.1.1", "2.2.2.2"]);
         assert_eq!(h.get("tls.certificate"), None);

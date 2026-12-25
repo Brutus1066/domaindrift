@@ -43,17 +43,12 @@ fn ask(prompt: &str) -> Option<String> {
 }
 
 fn words(s: &str) -> Vec<String> {
-    s.split([' ', ','])
-        .filter(|w| !w.is_empty())
-        .map(String::from)
-        .collect()
+    s.split([' ', ',']).filter(|w| !w.is_empty()).map(String::from).collect()
 }
 
 /// Whether any name is watched yet.
 fn watching() -> bool {
-    store::default_dir()
-        .and_then(|d| store::load(&d.join("baseline.json")))
-        .is_ok_and(|b| b.is_some_and(|b| !b.hosts.is_empty()))
+    store::default_dir().and_then(|d| store::load(&d.join("baseline.json"))).is_ok_and(|b| b.is_some_and(|b| !b.hosts.is_empty()))
 }
 
 /// Names typed now, or none to use the watched ones. `None`: nothing to do.
@@ -67,7 +62,7 @@ fn names_for(prompt: &str) -> Option<Vec<String>> {
 }
 
 pub fn run() -> Result<u8, String> {
-    report::banner("watch your domains and see what changed");
+    report::say(&report::banner("watch your domains and see what changed"));
     loop {
         for (i, (_, text)) in ITEMS.iter().enumerate() {
             println!("   {KEY}[{}]{KEY:#} {text}", i + 1);
@@ -78,18 +73,12 @@ pub fn run() -> Result<u8, String> {
         if answer.eq_ignore_ascii_case("q") {
             break;
         }
-        let picked = answer
-            .parse::<usize>()
-            .ok()
-            .and_then(|n| ITEMS.get(n.checked_sub(1)?));
+        let picked = answer.parse::<usize>().ok().and_then(|n| ITEMS.get(n.checked_sub(1)?));
         let Some(&(choice, _)) = picked else {
             println!("  {DIM}Type a number from the list, or q.{DIM:#}\n");
             continue;
         };
-        let with = |names: Vec<String>| CheckArgs {
-            names,
-            ..CheckArgs::default()
-        };
+        let with = |names: Vec<String>| CheckArgs { names, ..CheckArgs::default() };
         let done = match choice {
             Choice::Check => match watching() {
                 true => check(&with(Vec::new()), false).map(drop),
@@ -107,13 +96,9 @@ pub fn run() -> Result<u8, String> {
                 None => Ok(()),
             },
             Choice::Accept => {
-                println!(
-                    "  {DIM}Only accept after checking every change: accepted ones are no longer shown.{DIM:#}"
-                );
+                println!("  {DIM}Only accept after checking every change: accepted ones are no longer shown.{DIM:#}");
                 match ask("type yes to accept >") {
-                    Some(a) if a.eq_ignore_ascii_case("yes") && watching() => {
-                        check(&with(Vec::new()), true).map(drop)
-                    }
+                    Some(a) if a.eq_ignore_ascii_case("yes") && watching() => check(&with(Vec::new()), true).map(drop),
                     _ => {
                         println!("  {DIM}Nothing accepted.{DIM:#}");
                         Ok(())
@@ -125,23 +110,11 @@ pub fn run() -> Result<u8, String> {
                     let day = jiff::Timestamp::now().strftime("%Y-%m-%d").to_string();
                     let name = format!("domaindrift-report-{day}.md");
                     let path = std::path::absolute(&name).unwrap_or_else(|_| PathBuf::from(name));
-                    check(
-                        &CheckArgs {
-                            out: OutputArgs {
-                                report: Some(path),
-                                ..OutputArgs::default()
-                            },
-                            ..with(n)
-                        },
-                        false,
-                    )
-                    .map(drop)
+                    check(&CheckArgs { out: OutputArgs { report: Some(path), ..OutputArgs::default() }, ..with(n) }, false).map(drop)
                 }
                 None => Ok(()),
             },
-            Choice::Demo => {
-                crate::output(&demo::report(), &OutputArgs::default(), "demo").map(drop)
-            }
+            Choice::Demo => crate::output(&demo::report(), &OutputArgs::default(), "demo").map(drop),
         };
         if let Err(e) = done {
             println!("  {RED}error:{RED:#} {e}");

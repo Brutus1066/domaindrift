@@ -18,35 +18,23 @@ fn host(name: &str, facts: &[(&str, &[&str])]) -> Host {
 
 const ISSUER: &str = "C=US, O=Let's Encrypt, CN=R11";
 
-fn apex(
-    mx2: &str,
-    dmarc: &str,
-    fp: &str,
-    until: &str,
-    spf: &str,
-    lookups: &str,
-    csp: &[&str],
-) -> Host {
+fn apex(mx2: &str, dmarc: &str, fp: &str, until: &str, spf: &str, lookups: &str, csp: &[&str]) -> Host {
     let mut h = host(
         "example.com",
         &[
             ("dns.A", &["93.184.215.14"]),
             ("dns.AAAA", &["2606:2800:21f:cb07:6820:80da:af6b:8b2c"]),
             ("dns.CAA", &["0 issue \"letsencrypt.org\""]),
-            (
-                "dns.DS",
-                &["370 13 2 BE74359954660069D5C63D200C39F5603827D7DD02B56F120EE9F3A86764247C"],
-            ),
+            ("dns.DS", &["370 13 2 BE74359954660069D5C63D200C39F5603827D7DD02B56F120EE9F3A86764247C"]),
             ("dns.MX", &["10 mx1.example.com", mx2]),
             ("dns.NS", &["a.iana-servers.net", "b.iana-servers.net"]),
-            (
-                "dns.SOA",
-                &["primary ns.icann.org, contact noc.dns.icann.org"],
-            ),
-            (
-                "dns.TXT",
-                &["google-site-verification=6P08Ow5E-8Q0m6vQ7FMAqAYIDprkVV8fUf_7hZ4Qvc8"],
-            ),
+            ("dns.SOA", &["primary ns.icann.org, contact noc.dns.icann.org"]),
+            ("dns.TXT", &["google-site-verification=6P08Ow5E-8Q0m6vQ7FMAqAYIDprkVV8fUf_7hZ4Qvc8"]),
+            ("dns.NS hosts", &["a.iana-servers.net: exists", "b.iana-servers.net: exists"]),
+            ("reg.domain", &["example.com"]),
+            ("reg.registrar", &["Example Registrar Ltd"]),
+            ("reg.expires", &["2027-01-04T04:00:00Z"]),
+            ("reg.status", &["client transfer prohibited"]),
             ("mail.SPF", &[spf]),
             ("mail.SPF lookups", &[lookups]),
             ("mail.SPF problems", &[]),
@@ -57,17 +45,11 @@ fn apex(
             ("tls.issuer", &[ISSUER]),
             ("tls.subject", &["CN=example.com"]),
             ("tls.names", &["example.com", "www.example.com"]),
-            (
-                "tls.key",
-                &["EC 256 sha256:3f1b0c9d8e7a6b5c4d3e2f1a0b9c8d7e"],
-            ),
+            ("tls.key", &["EC 256 sha256:3f1b0c9d8e7a6b5c4d3e2f1a0b9c8d7e"]),
             ("tls.valid until", &[until]),
             ("tls.trust", &["trusted"]),
             ("tls.protocol", &["TLS 1.3"]),
-            (
-                "web.http",
-                &["http://example.com/ 301 -> https://example.com/ 200"],
-            ),
+            ("web.http", &["http://example.com/ 301 -> https://example.com/ 200"]),
             ("web.https", &["https://example.com/ 200"]),
             ("web.HSTS", &["max-age=31536000; includeSubDomains"]),
             ("web.CSP", csp),
@@ -77,13 +59,7 @@ fn apex(
         ],
     );
     let second = mx2.split_whitespace().nth(1).unwrap_or_default();
-    h.set(
-        "dns.MX hosts",
-        Fact::values(vec![
-            "mx1.example.com: exists".into(),
-            format!("{second}: exists"),
-        ]),
-    );
+    h.set("dns.MX hosts", Fact::values(vec!["mx1.example.com: exists".into(), format!("{second}: exists")]));
     h
 }
 
@@ -141,7 +117,7 @@ pub fn snapshots() -> (Snapshot, Snapshot) {
 pub fn report() -> Report {
     let (base, now) = snapshots();
     let at = NOW.parse::<jiff::Timestamp>().unwrap().as_second();
-    run::build(Some(&base), &now, at)
+    run::build(Some(&base), &now, at, &run::Ignore::default())
 }
 
 #[cfg(test)]
@@ -152,31 +128,16 @@ mod tests {
     #[test]
     fn the_demo_shows_each_kind_of_change() {
         let r = super::report();
-        assert_eq!(r.changes(), 9, "{:#?}", r.hosts[0].changes);
+        assert_eq!(r.changes(), 7, "{:#?}", r.hosts[0].changes);
         let apex = &r.hosts[0];
-        assert!(
-            apex.changes
-                .iter()
-                .any(|c| matches!(c, Change::Renewed { .. }))
-        );
-        assert!(
-            apex.changes
-                .iter()
-                .any(|c| matches!(c, Change::Added { key, .. } if key == "dns.MX"))
-        );
+        assert!(apex.changes.iter().any(|c| matches!(c, Change::Renewed { .. })));
+        assert!(apex.changes.iter().any(|c| matches!(c, Change::Added { key, .. } if key == "dns.MX")));
         let ids: Vec<&str> = r.findings().map(|f| f.id).collect();
         assert!(
-            apex.changes
-                .iter()
-                .any(|c| matches!(c, Change::Changed { key, new, .. } if key == "web.CSP" && new.is_empty())),
+            apex.changes.iter().any(|c| matches!(c, Change::Changed { key, new, .. } if key == "web.CSP" && new.is_empty())),
             "a Content-Security-Policy that went away is a change"
         );
-        for want in [
-            "dns.dangling-cname",
-            "mail.spf-lookups",
-            "mail.dmarc-none",
-            "web.no-csp",
-        ] {
+        for want in ["dns.dangling-cname", "mail.spf-lookups", "mail.dmarc-none", "web.no-csp", "reg.expiring"] {
             assert!(ids.contains(&want), "{want} missing from {ids:?}");
         }
         assert_eq!(r.count(Severity::High), 2);

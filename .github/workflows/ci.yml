@@ -1,5 +1,4 @@
-name: ci
-
+name: CI
 on:
   push:
     branches: [main]
@@ -26,15 +25,10 @@ jobs:
       - name: The menu opens in a real terminal
         if: runner.os == 'Linux'
         run: |
-          cargo build --locked
           printf 'q\n' | script -qec ./target/debug/domaindrift /dev/null | tee menu.txt
           grep -q 'Quit' menu.txt
-      - name: The demo (offline) reports changes
-        shell: bash
-        run: |
-          cargo run --locked -- demo || [ $? -eq 1 ]
 
-  msrv:
+  oldest-rust:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -42,3 +36,13 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install 1.89 --profile minimal
       - run: cargo +1.89 check --all-targets --locked
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo install cargo-audit --locked
+      # Fails on vulnerabilities; "unmaintained" notices are printed as warnings.
+      - run: cargo audit

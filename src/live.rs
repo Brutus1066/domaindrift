@@ -1,9 +1,9 @@
 //! The real network: DNS through hickory (the system's resolver, or one given), TLS through
 //! rustls with Mozilla's roots (the same verdict on every computer), and a minimal HTTP/1.1
-//! GET that reads only the response headers.
+//! GET.
 
 use crate::collect::hex;
-use crate::net::{Cert, Cookie, Dns, MAX_VALUE, Net, Response, Rtype, Security};
+use crate::net::{Ask, Cert, Cookie, Dns, MAX_VALUE, Miss, Net, Response, Rtype, Security};
 use hickory_resolver::config::{NameServerConfig, ResolveHosts, ResolverConfig};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::net::{DnsError, NetError};
@@ -23,7 +23,9 @@ use tokio::net::TcpStream;
 /// Time allowed for a TCP connection plus TLS handshake, and again for the response headers.
 pub const TIMEOUT: Duration = Duration::from_secs(10);
 /// The most bytes of response headers read.
-pub const MAX_HEADERS: usize = 32 * 1024;
+pub const MAX_HEADERS: usize = 64 * 1024;
+/// The largest body read: the list of registries has 72 kB.
+const MAX_BODY: usize = 1024 * 1024;
 
 #[derive(Clone)]
 pub struct Live {
@@ -52,16 +54,10 @@ impl Live {
     }
 
     fn tls_config(&self) -> Result<(Arc<rustls::ClientConfig>, Arc<Recorder>), String> {
-        let inner = rustls::client::WebPkiServerVerifier::builder_with_provider(
-            self.roots.clone(),
-            self.provider.clone(),
-        )
-        .build()
-        .map_err(|e| e.to_string())?;
-        let rec = Arc::new(Recorder {
-            inner,
-            result: Mutex::new(None),
-        });
+        let inner = rustls::client::WebPkiServerVerifier::builder_with_provider(self.roots.clone(), self.provider.clone())
+            .build()
+            .map_err(|e| e.to_string())?;
+        let rec = Arc::new(Recorder { inner, result: Mutex::new(None) });
         let cfg = rustls::ClientConfig::builder_with_provider(self.provider.clone())
             .with_safe_default_protocol_versions()
             .map_err(|e| e.to_string())?
@@ -76,17 +72,14 @@ impl Live {
         host: &str,
         addr: IpAddr,
         port: u16,
-    ) -> Result<(tokio_rustls::client::TlsStream<TcpStream>, Arc<Recorder>), String> {
-        let (cfg, rec) = self.tls_config()?;
-        let name = ServerName::try_from(host.to_string()).map_err(|e| e.to_string())?;
+    ) -> Result<(tokio_rustls::client::TlsStream<TcpStream>, Arc<Recorder>), Miss> {
+        let (cfg, rec) = self.tls_config().map_err(Miss::Failed)?;
+        let name = ServerName::try_from(host.to_string()).map_err(|e| Miss::Failed(e.to_string()))?;
         let tcp = connect(addr, port).await?;
-        let tls = tokio::time::timeout(
-            TIMEOUT,
-            tokio_rustls::TlsConnector::from(cfg).connect(name, tcp),
-        )
-        .await
-        .map_err(|_| format!("TLS handshake with {addr} timed out"))?
-        .map_err(|e| format!("TLS handshake with {addr} failed: {e}"))?;
+        let tls = tokio::time::timeout(TIMEOUT, tokio_rustls::TlsConnector::from(cfg).connect(name, tcp))
+            .await
+            .map_err(|_| Miss::TimedOut(format!("TLS handshake with {addr} timed out")))?
+            .map_err(|e| Miss::Failed(format!("TLS handshake with {addr} failed: {e}")))?;
         Ok((tls, rec))
     }
 }
@@ -99,9 +92,7 @@ fn resolver(server: Option<IpAddr>, payload: Option<u16>) -> Result<TokioResolve
             ResolverConfig::from_parts(None, vec![], vec![NameServerConfig::udp_and_tcp(ip)]),
             TokioRuntimeProvider::default(),
         ),
-        None => TokioResolver::builder_tokio().map_err(|e| {
-            format!("cannot read this computer's DNS settings ({e}); use --resolver IP")
-        })?,
+        None => TokioResolver::builder_tokio().map_err(|e| format!("cannot read this computer's DNS settings ({e}); use --resolver IP"))?,
     };
     let o = builder.options_mut();
     o.timeout = Duration::from_secs(5);
@@ -111,18 +102,16 @@ fn resolver(server: Option<IpAddr>, payload: Option<u16>) -> Result<TokioResolve
     if let Some(p) = payload {
         o.edns_payload_len = p;
     }
-    builder
-        .build()
-        .map_err(|e| format!("cannot set up DNS: {e}"))
+    builder.build().map_err(|e| format!("cannot set up DNS: {e}"))
 }
 
-async fn connect(addr: IpAddr, port: u16) -> Result<TcpStream, String> {
+async fn connect(addr: IpAddr, port: u16) -> Result<TcpStream, Miss> {
     match tokio::time::timeout(TIMEOUT, TcpStream::connect(SocketAddr::new(addr, port))).await {
-        Err(_) => Err(format!("connecting to {addr} port {port} timed out")),
+        Err(_) => Err(Miss::TimedOut(format!("connecting to {addr} port {port} timed out"))),
         Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
-            Err(format!("connection refused by {addr} port {port}"))
+            Err(Miss::Refused(format!("connection refused by {addr} port {port}")))
         }
-        Ok(Err(e)) => Err(format!("cannot connect to {addr} port {port}: {e}")),
+        Ok(Err(e)) => Err(Miss::Failed(format!("cannot connect to {addr} port {port}: {e}"))),
         Ok(Ok(s)) => Ok(s),
     }
 }
@@ -138,12 +127,8 @@ struct Recorder {
 fn trust_error(e: &rustls::Error) -> String {
     match e {
         rustls::Error::InvalidCertificate(c) => match c {
-            CertificateError::Expired | CertificateError::ExpiredContext { .. } => {
-                "the certificate expired".into()
-            }
-            CertificateError::NotValidYet | CertificateError::NotValidYetContext { .. } => {
-                "the certificate is not valid yet".into()
-            }
+            CertificateError::Expired | CertificateError::ExpiredContext { .. } => "the certificate expired".into(),
+            CertificateError::NotValidYet | CertificateError::NotValidYetContext { .. } => "the certificate is not valid yet".into(),
             CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. } => {
                 "the certificate is not for this name".into()
             }
@@ -158,6 +143,12 @@ fn trust_error(e: &rustls::Error) -> String {
     }
 }
 
+impl Recorder {
+    fn verdict(&self) -> Result<(), String> {
+        self.result.lock().unwrap().clone().unwrap_or(Err("not checked".into()))
+    }
+}
+
 impl ServerCertVerifier for Recorder {
     fn verify_server_cert(
         &self,
@@ -167,11 +158,7 @@ impl ServerCertVerifier for Recorder {
         ocsp: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        let r = self
-            .inner
-            .verify_server_cert(end_entity, intermediates, server_name, ocsp, now)
-            .map(|_| ())
-            .map_err(|e| trust_error(&e));
+        let r = self.inner.verify_server_cert(end_entity, intermediates, server_name, ocsp, now).map(|_| ()).map_err(|e| trust_error(&e));
         *self.result.lock().unwrap() = Some(r);
         Ok(ServerCertVerified::assertion())
     }
@@ -207,15 +194,7 @@ fn rdata(r: &RData) -> Option<String> {
         RData::AAAA(a) => a.to_string(),
         RData::CNAME(c) => name(&c.0),
         RData::NS(n) => name(&n.0),
-        RData::MX(m) => format!(
-            "{} {}",
-            m.preference,
-            if m.exchange.is_root() {
-                ".".to_string()
-            } else {
-                name(&m.exchange)
-            }
-        ),
+        RData::MX(m) => format!("{} {}", m.preference, if m.exchange.is_root() { ".".to_string() } else { name(&m.exchange) }),
         RData::TXT(t) => t.to_string(),
         RData::CAA(c) => c.to_string(),
         RData::SOA(s) => format!("primary {}, contact {}", name(&s.mname), name(&s.rname)),
@@ -224,13 +203,7 @@ fn rdata(r: &RData) -> Option<String> {
             if b.len() < 4 {
                 return None;
             }
-            format!(
-                "{} {} {} {}",
-                u16::from_be_bytes([b[0], b[1]]),
-                b[2],
-                b[3],
-                hex(&b[4..]).to_uppercase()
-            )
+            format!("{} {} {} {}", u16::from_be_bytes([b[0], b[1]]), b[2], b[3], hex(&b[4..]).to_uppercase())
         }
         _ => return None,
     })
@@ -266,35 +239,34 @@ fn dns_error(e: &NetError) -> Dns {
     }
 }
 
-/// Reads response headers: status, Location and Strict-Transport-Security.
-async fn read_head<S: AsyncRead + AsyncWrite + Unpin>(
-    mut s: S,
-    host: &str,
-    port: u16,
-    https: bool,
-    path: &str,
-) -> Result<Response, String> {
-    let default = if https { 443 } else { 80 };
-    let host_header = if port == default {
-        host.to_string()
-    } else {
-        format!("{host}:{port}")
-    };
-    let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: domaindrift/{}\r\nAccept: */*\r\nConnection: close\r\n\r\n",
-        env!("CARGO_PKG_VERSION")
+/// Sends the request and reads the answer: the headers, and the body when asked for.
+async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, ask: &Ask) -> Result<Response, Miss> {
+    let default = if ask.https { 443 } else { 80 };
+    let host = if ask.port == default { ask.host.clone() } else { format!("{}:{}", ask.host, ask.port) };
+    let request = format!(
+        "GET {} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: domaindrift/{}\r\nAccept: {}\r\nConnection: close\r\n\r\n",
+        ask.path,
+        env!("CARGO_PKG_VERSION"),
+        ask.body.unwrap_or("*/*"),
     );
     let io = async {
-        s.write_all(req.as_bytes()).await?;
+        s.write_all(request.as_bytes()).await?;
         let mut buf = Vec::with_capacity(4096);
         let mut chunk = [0u8; 4096];
         loop {
-            let n = s.read(&mut chunk).await?;
-            if n == 0 {
-                break;
-            }
+            let n = match s.read(&mut chunk).await {
+                Ok(n) => n,
+                // Many servers close without saying goodbye once everything was sent.
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => 0,
+                Err(e) => return Err(e),
+            };
             buf.extend_from_slice(&chunk[..n]);
-            if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= MAX_HEADERS {
+            let head = head_end(&buf);
+            let is_enough = match head {
+                Some(end) => ask.body.is_none() || body(&buf[..end], &buf[end..], n == 0).is_ok(),
+                None => buf.len() >= MAX_HEADERS,
+            };
+            if n == 0 || is_enough || buf.len() >= MAX_HEADERS + MAX_BODY {
                 break;
             }
         }
@@ -302,17 +274,66 @@ async fn read_head<S: AsyncRead + AsyncWrite + Unpin>(
     };
     let buf = tokio::time::timeout(TIMEOUT, io)
         .await
-        .map_err(|_| "no answer within 10 s".to_string())?
-        .map_err(|e| format!("reading the answer: {e}"))?;
-    parse_head(&buf)
+        .map_err(|_| Miss::TimedOut("no answer within 10 s".into()))?
+        .map_err(|e| Miss::Failed(format!("reading the answer: {e}")))?;
+    let mut r = parse_head(&buf).map_err(Miss::Failed)?;
+    if ask.body.is_some() {
+        let end = head_end(&buf).unwrap_or(buf.len());
+        r.body = body(&buf[..end], &buf[end..], true).map_err(Miss::Failed)?;
+    }
+    Ok(r)
 }
 
+/// Where the headers of the final answer end. Answers before it (100 to 199, such as Early
+/// Hints) are passed over.
+fn head_end(buf: &[u8]) -> Option<usize> {
+    let end = buf.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
+    let is_early = buf.starts_with(b"HTTP/1.1 1") && !buf.starts_with(b"HTTP/1.1 101");
+    if is_early { head_end(&buf[end..]).map(|e| end + e) } else { Some(end) }
+}
+
+/// The body in `rest`, which follows the headers. An error when it is not complete.
+fn body(head: &[u8], rest: &[u8], is_closed: bool) -> Result<Vec<u8>, String> {
+    let cut = || "the answer was cut off".to_string();
+    let head = String::from_utf8_lossy(head).to_ascii_lowercase();
+    let header =
+        |name: &str| head.lines().rev().find_map(|l| l.split_once(':').filter(|(k, _)| *k == name).map(|(_, v)| v.trim().to_string()));
+    if header("transfer-encoding").is_some_and(|t| t.ends_with("chunked")) {
+        return unchunk(rest).ok_or_else(cut);
+    }
+    match header("content-length").and_then(|l| l.parse::<usize>().ok()) {
+        Some(n) => rest.get(..n).map(<[u8]>::to_vec).ok_or_else(cut),
+        None if is_closed => Ok(rest.to_vec()),
+        None => Err(cut()),
+    }
+}
+
+/// `5\r\nhello\r\n0\r\n\r\n` is `hello`.
+fn unchunk(mut rest: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let line = rest.windows(2).position(|w| w == b"\r\n")?;
+        let size = std::str::from_utf8(&rest[..line]).ok()?.split(';').next()?.trim();
+        let size = usize::from_str_radix(size, 16).ok()?;
+        if size == 0 {
+            return Some(out);
+        }
+        let end = (line + 2).checked_add(size)?;
+        out.extend_from_slice(rest.get(line + 2..end)?);
+        rest = rest.get(end..)?.strip_prefix(b"\r\n")?;
+    }
+}
+
+/// The final answer's status and headers. One that was cut off is an error: a header that is
+/// missing from half an answer is not a missing header.
 pub fn parse_head(buf: &[u8]) -> Result<Response, String> {
-    let end = buf
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .unwrap_or(buf.len().min(MAX_HEADERS));
-    let text = String::from_utf8_lossy(&buf[..end]);
+    if !buf.starts_with(b"HTTP/") {
+        return Err("not an HTTP answer".into());
+    }
+    let end = head_end(buf).ok_or("the answer was cut off before the end of its headers")?;
+    let text = String::from_utf8_lossy(&buf[..end - 4]);
+    // The last answer in what was read.
+    let text = text.rsplit("\r\n\r\n").next().unwrap_or("");
     let mut lines = text.split("\r\n");
     let status_line = lines.next().unwrap_or("");
     let mut parts = status_line.split_whitespace();
@@ -322,17 +343,8 @@ pub fn parse_head(buf: &[u8]) -> Result<Response, String> {
     if !proto.starts_with("HTTP/") {
         return Err("not an HTTP answer".into());
     }
-    let status = code
-        .parse::<u16>()
-        .ok()
-        .filter(|c| (100..600).contains(c))
-        .ok_or("not an HTTP answer")?;
-    let mut r = Response {
-        status,
-        location: None,
-        hsts: None,
-        security: Security::default(),
-    };
+    let status = code.parse::<u16>().ok().filter(|c| (100..600).contains(c)).ok_or("not an HTTP answer")?;
+    let mut r = Response { status, location: None, hsts: None, security: Security::default(), trust: Ok(()), body: Vec::new() };
     for l in lines {
         if let Some((k, v)) = l.split_once(':') {
             let v = v.trim().to_string();
@@ -348,15 +360,9 @@ pub fn parse_head(buf: &[u8]) -> Result<Response, String> {
                     });
                 }
                 "x-frame-options" if s.frame_options.is_none() => s.frame_options = Some(clean(&v)),
-                "x-content-type-options" if s.content_type_options.is_none() => {
-                    s.content_type_options = Some(clean(&v))
-                }
-                "referrer-policy" if s.referrer_policy.is_none() => {
-                    s.referrer_policy = Some(clean(&v))
-                }
-                "permissions-policy" if s.permissions_policy.is_none() => {
-                    s.permissions_policy = Some(clean(&v))
-                }
+                "x-content-type-options" if s.content_type_options.is_none() => s.content_type_options = Some(clean(&v)),
+                "referrer-policy" if s.referrer_policy.is_none() => s.referrer_policy = Some(clean(&v)),
+                "permissions-policy" if s.permissions_policy.is_none() => s.permissions_policy = Some(clean(&v)),
                 "server" if s.server.is_none() => s.server = Some(clean(&v)),
                 "x-powered-by" if s.powered_by.is_none() => s.powered_by = Some(clean(&v)),
                 "set-cookie" if s.cookies.len() < MAX_COOKIES => {
@@ -376,10 +382,7 @@ const MAX_COOKIES: usize = 32;
 
 /// A header value without control characters, cut at `MAX_VALUE` characters.
 fn clean(v: &str) -> String {
-    v.chars()
-        .filter(|c| !c.is_control())
-        .take(MAX_VALUE)
-        .collect()
+    v.chars().filter(|c| !c.is_control()).take(MAX_VALUE).collect()
 }
 
 /// The name and flags of a `Set-Cookie` value. The value of the cookie is dropped here, so it
@@ -387,21 +390,11 @@ fn clean(v: &str) -> String {
 pub fn parse_cookie(v: &str) -> Option<Cookie> {
     let mut parts = v.split(';');
     let (name, _value) = parts.next()?.split_once('=')?;
-    let name: String = name
-        .trim()
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(64)
-        .collect();
+    let name: String = name.trim().chars().filter(|c| !c.is_control()).take(64).collect();
     if name.is_empty() {
         return None;
     }
-    let mut c = Cookie {
-        name,
-        secure: false,
-        http_only: false,
-        same_site: None,
-    };
+    let mut c = Cookie { name, secure: false, http_only: false, same_site: None };
     for a in parts {
         let a = a.trim();
         let (k, val) = a.split_once('=').unwrap_or((a, ""));
@@ -426,16 +419,13 @@ pub fn parse_cookie(v: &str) -> Option<Cookie> {
 /// Facts of a certificate: fingerprint, names, issuer, key, validity.
 pub fn describe(der: &[u8]) -> Result<Cert, String> {
     use x509_parser::prelude::*;
-    let (_, c) =
-        X509Certificate::from_der(der).map_err(|e| format!("unreadable certificate: {e}"))?;
+    let (_, c) = X509Certificate::from_der(der).map_err(|e| format!("unreadable certificate: {e}"))?;
     let mut names = Vec::new();
     if let Ok(Some(san)) = c.subject_alternative_name() {
         for n in &san.value.general_names {
             match n {
                 GeneralName::DNSName(d) => names.push(d.to_ascii_lowercase()),
-                GeneralName::IPAddress(b) if b.len() == 4 => {
-                    names.push(std::net::Ipv4Addr::new(b[0], b[1], b[2], b[3]).to_string())
-                }
+                GeneralName::IPAddress(b) if b.len() == 4 => names.push(std::net::Ipv4Addr::new(b[0], b[1], b[2], b[3]).to_string()),
                 GeneralName::IPAddress(b) if b.len() == 16 => {
                     let a: [u8; 16] = (*b).try_into().unwrap_or([0; 16]);
                     names.push(std::net::Ipv6Addr::from(a).to_string())
@@ -471,50 +461,33 @@ impl Net for Live {
         let fqdn = format!("{name}.");
         let first = self.resolver.lookup(fqdn.as_str(), rtype(t)).await;
         let answer = match first {
-            Err(ref e) if matches!(dns_error(e), Dns::Failed(_)) => {
-                match self.big.lookup(fqdn.as_str(), rtype(t)).await {
-                    Ok(l) => Ok(l),
-                    Err(e2) if !matches!(dns_error(&e2), Dns::Failed(_)) => Err(e2),
-                    Err(_) => first,
-                }
-            }
+            Err(ref e) if matches!(dns_error(e), Dns::Failed(_)) => match self.big.lookup(fqdn.as_str(), rtype(t)).await {
+                Ok(l) => Ok(l),
+                Err(e2) if !matches!(dns_error(&e2), Dns::Failed(_)) => Err(e2),
+                Err(_) => first,
+            },
             other => other,
         };
         match answer {
             Ok(l) => {
                 let want = rtype(t);
-                let mut v: Vec<String> = l
-                    .answers()
-                    .iter()
-                    .filter(|r| r.record_type() == want)
-                    .filter_map(|r| rdata(&r.data))
-                    .collect();
+                let mut v: Vec<String> = l.answers().iter().filter(|r| r.record_type() == want).filter_map(|r| rdata(&r.data)).collect();
                 v.sort();
                 v.dedup();
-                if v.is_empty() {
-                    Dns::NoData
-                } else {
-                    Dns::Records(v)
-                }
+                if v.is_empty() { Dns::NoData } else { Dns::Records(v) }
             }
             Err(e) => dns_error(&e),
         }
     }
 
-    async fn cert(&self, host: &str, addr: IpAddr) -> Result<Cert, String> {
+    async fn cert(&self, host: &str, addr: IpAddr) -> Result<Cert, Miss> {
+        let none = || Miss::Failed("the server sent no certificate".into());
         let (tls, rec) = self.handshake(host, addr, 443).await?;
         let (_, conn) = tls.get_ref();
-        let chain = conn
-            .peer_certificates()
-            .ok_or("the server sent no certificate")?;
-        let leaf = chain.first().ok_or("the server sent no certificate")?;
-        let mut c = describe(leaf.as_ref())?;
-        c.trust = rec
-            .result
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap_or(Err("not checked".into()));
+        let chain = conn.peer_certificates().ok_or_else(none)?;
+        let leaf = chain.first().ok_or_else(none)?;
+        let mut c = describe(leaf.as_ref()).map_err(Miss::Failed)?;
+        c.trust = rec.verdict();
         c.protocol = match conn.protocol_version() {
             Some(rustls::ProtocolVersion::TLSv1_3) => "TLS 1.3".into(),
             Some(rustls::ProtocolVersion::TLSv1_2) => "TLS 1.2".into(),
@@ -524,21 +497,14 @@ impl Net for Live {
         Ok(c)
     }
 
-    async fn get(
-        &self,
-        https: bool,
-        host: &str,
-        port: u16,
-        path: &str,
-        addr: IpAddr,
-    ) -> Result<Response, String> {
-        if https {
-            let (tls, _) = self.handshake(host, addr, port).await?;
-            read_head(tls, host, port, true, path).await
-        } else {
-            let tcp = connect(addr, port).await?;
-            read_head(tcp, host, port, false, path).await
+    async fn get(&self, ask: Ask, addr: IpAddr) -> Result<Response, Miss> {
+        if !ask.https {
+            return exchange(connect(addr, ask.port).await?, &ask).await;
         }
+        let (tls, rec) = self.handshake(&ask.host, addr, ask.port).await?;
+        let mut r = exchange(tls, &ask).await?;
+        r.trust = rec.verdict();
+        Ok(r)
     }
 }
 
@@ -555,16 +521,8 @@ mod tests {
         let no = |rc| NetError::Dns(DnsError::NoRecordsFound(NoRecords::new(q.clone(), rc)));
         assert_eq!(dns_error(&no(ResponseCode::NXDomain)), Dns::NoName);
         assert_eq!(dns_error(&no(ResponseCode::NoError)), Dns::NoData);
-        assert!(matches!(
-            dns_error(&NetError::Dns(DnsError::ResponseCode(
-                ResponseCode::ServFail
-            ))),
-            Dns::Failed(_)
-        ));
-        assert_eq!(
-            dns_error(&NetError::Timeout),
-            Dns::Failed("timed out".into())
-        );
+        assert!(matches!(dns_error(&NetError::Dns(DnsError::ResponseCode(ResponseCode::ServFail))), Dns::Failed(_)));
+        assert_eq!(dns_error(&NetError::Timeout), Dns::Failed("timed out".into()));
     }
 
     #[test]
@@ -578,7 +536,26 @@ mod tests {
         assert_eq!(r.hsts.as_deref(), Some("max-age=63072000"));
         assert!(parse_head(b"SSH-2.0-OpenSSH_9.6\r\n").is_err());
         assert!(parse_head(b"HTTP/1.1 999 x\r\n\r\n").is_err());
-        assert_eq!(parse_head(b"HTTP/1.0 200 OK\r\n").unwrap().status, 200);
+        assert!(parse_head(b"HTTP/1.1 200 OK\r\nServer: x\r\n").unwrap_err().contains("cut off"));
+        // what comes before the answer is not the answer
+        let r = parse_head(b"HTTP/1.1 103 Early Hints\r\nLink: </x>\r\n\r\nHTTP/1.1 200 OK\r\nServer: y\r\n\r\n").unwrap();
+        assert_eq!((r.status, r.security.server.as_deref()), (200, Some("y")));
+        assert!(parse_head(b"HTTP/1.1 103 Early Hints\r\n\r\n").is_err());
+    }
+
+    #[test]
+    fn bodies() {
+        let read = |head: &str, rest: &[u8], closed| body(head.as_bytes(), rest, closed).ok();
+        assert_eq!(read("Content-Length: 2\r\n", b"ab", false).as_deref(), Some(&b"ab"[..]));
+        assert_eq!(read("Content-Length: 3\r\n", b"ab", true), None);
+        assert_eq!(read("", b"ab", true).as_deref(), Some(&b"ab"[..]));
+        assert_eq!(read("", b"ab", false), None);
+        let chunked = b"5;x=y\r\nhello\r\n1\r\n!\r\n0\r\n\r\n";
+        assert_eq!(read("Transfer-Encoding: chunked\r\n", chunked, false).as_deref(), Some(&b"hello!"[..]));
+        for cut in 0..chunked.len() - 4 {
+            assert_eq!(unchunk(&chunked[..cut]), None, "{cut}");
+        }
+        assert_eq!(unchunk(b"ffffffffffffffff\r\nx"), None);
     }
 
     #[test]
@@ -589,25 +566,15 @@ mod tests {
         .unwrap();
         let s = r.security;
         assert_eq!(s.csp.as_deref(), Some("default-src 'self', img-src *"));
-        assert_eq!(
-            s.frame_options.as_deref(),
-            Some("DENY"),
-            "the first one counts"
-        );
+        assert_eq!(s.frame_options.as_deref(), Some("DENY"), "the first one counts");
         assert_eq!(s.content_type_options.as_deref(), Some("nosniff"));
         assert_eq!(s.referrer_policy.as_deref(), Some("no-referrer"));
         assert_eq!(s.permissions_policy.as_deref(), Some("camera=()"));
         assert_eq!(s.server.as_deref(), Some("nginx/1.18.0"));
         assert_eq!(s.powered_by.as_deref(), Some("PHP/7.4.3"));
         let shown: Vec<String> = s.cookies.iter().map(Cookie::show).collect();
-        assert_eq!(
-            shown,
-            ["sid: Secure; HttpOnly; SameSite=Lax", "t: no flags"]
-        );
-        assert!(
-            !format!("{s:?}").contains("SECRETVALUE"),
-            "a cookie's value is dropped while parsing"
-        );
+        assert_eq!(shown, ["sid: Secure; HttpOnly; SameSite=Lax", "t: no flags"]);
+        assert!(!format!("{s:?}").contains("SECRETVALUE"), "a cookie's value is dropped while parsing");
         // nothing sent: nothing recorded
         let r = parse_head(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
         assert_eq!(r.security, Security::default());
@@ -618,10 +585,7 @@ mod tests {
         let c = parse_cookie("A=b; SECURE; httponly; SameSite=STRICT; Max-Age=5").unwrap();
         assert_eq!(c.show(), "A: Secure; HttpOnly; SameSite=Strict");
         assert_eq!(parse_cookie("A=b; SameSite=bogus").unwrap().same_site, None);
-        assert_eq!(
-            parse_cookie("A=b; SameSite=None; Secure").unwrap().show(),
-            "A: Secure; SameSite=None"
-        );
+        assert_eq!(parse_cookie("A=b; SameSite=None; Secure").unwrap().show(), "A: Secure; SameSite=None");
         assert_eq!(parse_cookie("no-equals-sign"), None);
         assert_eq!(parse_cookie("=value"), None);
         assert_eq!(parse_cookie(""), None);
@@ -629,10 +593,8 @@ mod tests {
 
     #[test]
     fn header_values_are_cleaned_and_cut() {
-        let long = "a".repeat(5000);
-        let raw = format!(
-            "HTTP/1.1 200 OK\r\nServer: ng\x1b[31minx\x07\r\nContent-Security-Policy: {long}\r\n\r\n"
-        );
+        let long = "a".repeat(MAX_VALUE + 9);
+        let raw = format!("HTTP/1.1 200 OK\r\nServer: ng\x1b[31minx\x07\r\nContent-Security-Policy: {long}\r\n\r\n");
         let r = parse_head(raw.as_bytes()).unwrap();
         assert_eq!(r.security.server.as_deref(), Some("ng[31minx"));
         assert_eq!(r.security.csp.unwrap().chars().count(), MAX_VALUE);
@@ -642,30 +604,20 @@ mod tests {
             raw.push_str(&format!("Set-Cookie: c{i}=1\r\n"));
         }
         raw.push_str("\r\n");
-        assert_eq!(
-            parse_head(raw.as_bytes()).unwrap().security.cookies.len(),
-            MAX_COOKIES
-        );
+        assert_eq!(parse_head(raw.as_bytes()).unwrap().security.cookies.len(), MAX_COOKIES);
     }
 
     #[test]
     fn certificate_facts() {
-        let mut params =
-            rcgen::CertificateParams::new(vec!["Www.X.org".into(), "x.org".into()]).unwrap();
-        params
-            .distinguished_name
-            .push(rcgen::DnType::OrganizationName, "Test");
+        let mut params = rcgen::CertificateParams::new(vec!["Www.X.org".into(), "x.org".into()]).unwrap();
+        params.distinguished_name.push(rcgen::DnType::OrganizationName, "Test");
         params.not_after = rcgen::date_time_ymd(2030, 1, 2);
         let key = rcgen::KeyPair::generate().unwrap();
         let cert = params.self_signed(&key).unwrap();
         let c = describe(cert.der()).unwrap();
         assert_eq!(c.names, ["www.x.org", "x.org"]);
         assert!(c.issuer.contains("O=Test"), "{}", c.issuer);
-        assert!(
-            c.key.starts_with("EC ") && c.key.contains(" sha256:"),
-            "{}",
-            c.key
-        );
+        assert!(c.key.starts_with("EC ") && c.key.contains(" sha256:"), "{}", c.key);
         assert_eq!(crate::collect::rfc3339(c.not_after), "2030-01-02T00:00:00Z");
         assert_eq!(c.fingerprint.len(), 64);
         assert!(describe(b"nonsense").is_err());

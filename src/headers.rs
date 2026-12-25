@@ -35,6 +35,12 @@ pub enum Page {
     Unknown(String),
 }
 
+/// Whether an HSTS header switches HSTS on: `max-age=0` switches it off.
+pub fn hsts_is_on(value: &str) -> bool {
+    let age = value.split(';').filter_map(|p| p.split_once('=')).find(|(k, _)| k.trim().eq_ignore_ascii_case("max-age"));
+    age.and_then(|(_, v)| v.trim().trim_matches('"').parse::<u64>().ok()).is_some_and(|age| age > 0)
+}
+
 /// Records the headers as facts. A page that was not reached is "could not check", never
 /// "none": a missing header and an unreachable page must not look alike.
 pub fn set_facts(h: &mut Host, page: &Page) {
@@ -67,43 +73,30 @@ mod tests {
     use crate::net::Cookie;
 
     #[test]
+    fn hsts() {
+        assert!(hsts_is_on("includeSubDomains; Max-Age=\"31536000\""));
+        assert!(!hsts_is_on("max-age=0; includeSubDomains") && !hsts_is_on("includeSubDomains"));
+    }
+
+    #[test]
     fn facts_for_each_kind_of_answer() {
         let mut h = Host::new("x.org");
         set_facts(&mut h, &Page::NoHttps);
         assert!(KEYS.iter().all(|k| h.facts[*k] == Fact::none()));
         set_facts(&mut h, &Page::Unknown("the page answered 503".into()));
-        assert!(
-            KEYS.iter()
-                .all(|k| matches!(h.facts[*k], Fact::Unchecked(_)))
-        );
+        assert!(KEYS.iter().all(|k| matches!(h.facts[*k], Fact::Unchecked(_))));
         let s = Security {
             csp: Some("default-src 'self'".into()),
             server: Some("nginx".into()),
             cookies: vec![
-                Cookie {
-                    name: "sid".into(),
-                    secure: true,
-                    http_only: true,
-                    same_site: Some("Lax".into()),
-                },
-                Cookie {
-                    name: "t".into(),
-                    secure: false,
-                    http_only: false,
-                    same_site: None,
-                },
+                Cookie { name: "sid".into(), secure: true, http_only: true, same_site: Some("Lax".into()) },
+                Cookie { name: "t".into(), secure: false, http_only: false, same_site: None },
             ],
             ..Security::default()
         };
         set_facts(&mut h, &Page::Seen(s));
         assert_eq!(h.get("web.CSP").unwrap(), ["default-src 'self'"]);
-        assert_eq!(
-            h.get("web.X-Frame-Options").unwrap(),
-            <[String; 0]>::default()
-        );
-        assert_eq!(
-            h.get("web.cookies").unwrap(),
-            ["sid: Secure; HttpOnly; SameSite=Lax", "t: no flags"]
-        );
+        assert_eq!(h.get("web.X-Frame-Options").unwrap(), <[String; 0]>::default());
+        assert_eq!(h.get("web.cookies").unwrap(), ["sid: Secure; HttpOnly; SameSite=Lax", "t: no flags"]);
     }
 }

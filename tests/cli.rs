@@ -8,20 +8,13 @@ fn run(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_domaindrift"))
         .args(args)
         .env("NO_COLOR", "1")
-        .env(
-            "DOMAINDRIFT_DATA",
-            std::env::temp_dir().join("domaindrift-cli-test-unused"),
-        )
+        .env("DOMAINDRIFT_DATA", std::env::temp_dir().join("domaindrift-cli-test-unused"))
         .output()
         .unwrap()
 }
 
 fn text(o: &Output) -> String {
-    format!(
-        "{}{}",
-        String::from_utf8_lossy(&o.stdout),
-        String::from_utf8_lossy(&o.stderr)
-    )
+    format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
 }
 
 fn code(o: &Output) -> i32 {
@@ -35,12 +28,12 @@ fn demo_text() {
     assert_eq!(code(&o), 1, "{t}");
     for want in [
         "example.com",
-        "+ NEW     DNS MX",
+        "+ NEW     DNS MX ",
         "renewed Certificate",
         "~ CHANGED Mail DMARC",
         "Points to example-shop.storefront-host.example, which does not exist",
         "~ CHANGED Web CSP",
-        "[!!] 9 CHANGES",
+        "[!!] 7 CHANGES",
         "If they are yours: domaindrift accept",
     ] {
         assert!(t.contains(want), "{want} missing:\n{t}");
@@ -59,25 +52,11 @@ fn demo_json_and_reports() {
     let md = d.path().join("r.md");
     let js = d.path().join("r.json");
     assert_eq!(code(&run(&["demo", "--report", md.to_str().unwrap()])), 1);
-    assert_eq!(
-        code(&run(&[
-            "demo",
-            "--report",
-            js.to_str().unwrap(),
-            "--fail-on",
-            "never"
-        ])),
-        3,
-        "changes, but no finding is asked for"
-    );
+    assert_eq!(code(&run(&["demo", "--report", js.to_str().unwrap(), "--fail-on", "never"])), 3, "changes, but no finding is asked for");
     let m = std::fs::read_to_string(&md).unwrap();
     assert!(m.starts_with("# DomainDrift report"), "{m}");
-    assert!(
-        m.contains("| + NEW | DNS MX | 20 mx.mail-relay.example.net |"),
-        "{m}"
-    );
-    let j: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&js).unwrap()).unwrap();
+    assert!(m.contains("| + NEW | DNS MX | 20 mx.mail-relay.example.net |"), "{m}");
+    let j: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&js).unwrap()).unwrap();
     assert_eq!(j["schema"], 1);
     let bad = run(&["demo", "--report", d.path().join("r.txt").to_str().unwrap()]);
     assert_eq!(code(&bad), 2);
@@ -104,6 +83,9 @@ fn errors_before_any_network_use() {
     assert!(text(&o).contains("nmaes"), "{}", text(&o));
     let o = run(&["check", "x.org", "--dkim", "bad selector", "--baseline", b]);
     assert_eq!(code(&o), 2);
+    let o = run(&["check", "x.org", "--ignore", "server", "--baseline", b]);
+    assert_eq!(code(&o), 2);
+    assert!(text(&o).contains("not something to ignore"), "{}", text(&o));
     std::fs::write(&base, "{ damaged").unwrap();
     let o = run(&["check", "x.org", "--baseline", b]);
     assert_eq!(code(&o), 2);
@@ -111,10 +93,8 @@ fn errors_before_any_network_use() {
 }
 
 fn write_baseline(p: &Path, names: &[&str]) {
-    let hosts: Vec<serde_json::Value> = names
-        .iter()
-        .map(|n| serde_json::json!({"name": n, "facts": {"dns.name": {"values": ["exists"]}}}))
-        .collect();
+    let hosts: Vec<serde_json::Value> =
+        names.iter().map(|n| serde_json::json!({"name": n, "facts": {"dns.name": {"values": ["exists"]}}})).collect();
     let s = serde_json::json!({
         "schema": 1, "tool": "domaindrift", "version": "0.1.0",
         "collected_at": "2026-12-13T00:00:00Z", "hosts": hosts
@@ -130,13 +110,26 @@ fn forget_names() {
     write_baseline(&base, &["a.org", "b.org"]);
     let o = run(&["forget", "A.org.", "--baseline", b]);
     assert_eq!(code(&o), 0, "{}", text(&o));
-    let left: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&base).unwrap()).unwrap();
+    let left: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&base).unwrap()).unwrap();
     assert_eq!(left["hosts"].as_array().unwrap().len(), 1);
     assert_eq!(left["hosts"][0]["name"], "b.org");
     let o = run(&["forget", "c.org", "--baseline", b]);
     assert_eq!(code(&o), 2);
     assert!(text(&o).contains("not in the baseline"));
+}
+
+/// A closed pipe (`domaindrift demo | head -1`) is no crash.
+#[test]
+fn a_reader_that_goes_away() {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_domaindrift"))
+        .arg("demo")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(c.stdout.take());
+    let o = c.wait_with_output().unwrap();
+    assert_eq!((o.status.code(), String::from_utf8_lossy(&o.stderr).as_ref()), (Some(1), ""));
 }
 
 #[test]

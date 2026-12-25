@@ -1,13 +1,18 @@
-//! Prints a check for people (colours when the terminal supports them; NO_COLOR and redirected
-//! output are respected by anstream), as Markdown, or as JSON.
+//! A check as text for people, with colours, as Markdown, or as JSON.
 
 use crate::checks::{Finding, Severity};
 use crate::diff::Change;
 use crate::model::{self, Fact, Host};
 use crate::run::{HostReport, Report};
-use anstream::println;
 use anstyle::{AnsiColor, Style};
 use std::fmt::Write as _;
+use std::io::Write as _;
+
+/// `writeln!` to a string, which cannot fail.
+macro_rules! out {
+    ($o:expr) => { $o.push('\n') };
+    ($o:expr, $($arg:tt)*) => {{ let _ = writeln!($o, $($arg)*); }};
+}
 
 const BOLD: Style = Style::new().bold();
 const DIM: Style = Style::new().dimmed();
@@ -29,33 +34,28 @@ const LOGO: [&str; 5] = [
     r"| |_| | (_) | | | | | | (_| | | | | | |_| | |  | |  _| |_ ",
     r"|____/ \___/|_| |_| |_|\__,_|_|_| |_|____/|_|  |_|_|  \__|",
 ];
-const GRADIENT: [AnsiColor; 5] = [
-    AnsiColor::BrightCyan,
-    AnsiColor::Cyan,
-    AnsiColor::BrightBlue,
-    AnsiColor::Blue,
-    AnsiColor::BrightMagenta,
-];
+const GRADIENT: [AnsiColor; 5] = [AnsiColor::BrightCyan, AnsiColor::Cyan, AnsiColor::BrightBlue, AnsiColor::Blue, AnsiColor::BrightMagenta];
 
-pub fn banner(subtitle: &str) {
-    println!();
+/// Prints text, with colours when the terminal shows them. A reader that went away, such as
+/// `head`, is no reason to complain.
+pub fn say(text: &str) {
+    let _ = anstream::stdout().write_all(text.as_bytes());
+}
+
+pub fn banner(subtitle: &str) -> String {
+    let mut o = String::new();
+    out!(o);
     for (line, colour) in LOGO.iter().zip(GRADIENT) {
         let style = colour.on_default().bold();
-        println!("  {style}{}{style:#}", line.trim_end());
+        out!(o, "  {style}{}{style:#}", line.trim_end());
     }
-    println!(
-        "  {DIM}v{}  |  {subtitle}  |  kindware.dev{DIM:#}",
-        env!("CARGO_PKG_VERSION")
-    );
-    println!();
+    out!(o, "  {DIM}v{}  |  {subtitle}  |  kindware.dev{DIM:#}", env!("CARGO_PKG_VERSION"));
+    out!(o);
+    o
 }
 
 fn cut(s: &str, all: bool) -> String {
-    if all || s.chars().count() <= SHORT {
-        s.to_string()
-    } else {
-        format!("{}...", s.chars().take(SHORT - 3).collect::<String>())
-    }
+    if all || s.chars().count() <= SHORT { s.to_string() } else { format!("{}...", s.chars().take(SHORT - 3).collect::<String>()) }
 }
 
 /// Two long values that differ only past the cut would look the same, so both are shown from
@@ -76,26 +76,15 @@ fn cut_pair(old: &str, new: &str, all: bool) -> (String, String) {
 
 /// "DNS MX", "Mail SPF lookups", "Certificate valid until".
 pub fn fact_label(key: &str) -> String {
-    format!(
-        "{} {}",
-        model::area_label(model::area(key)),
-        model::short(key)
-    )
+    format!("{} {}", model::area_label(model::area(key)), model::short(key))
 }
 
 fn when(rfc3339: &str) -> String {
-    rfc3339
-        .get(..16)
-        .map(|s| format!("{} UTC", s.replace('T', " ")))
-        .unwrap_or_else(|| rfc3339.to_string())
+    rfc3339.get(..16).map(|s| format!("{} UTC", s.replace('T', " "))).unwrap_or_else(|| rfc3339.to_string())
 }
 
 fn values(v: &[String]) -> String {
-    if v.is_empty() {
-        "(none)".into()
-    } else {
-        v.join("; ")
-    }
+    if v.is_empty() { "(none)".into() } else { v.join("; ") }
 }
 
 fn severity_style(s: Severity) -> Style {
@@ -109,34 +98,19 @@ fn severity_style(s: Severity) -> Style {
 
 fn change_line(c: &Change, all: bool) -> (Style, &'static str, String, String) {
     match c {
-        Change::Added { key, values: v } => {
-            (GREEN, "+ NEW    ", fact_label(key), cut(&values(v), all))
-        }
-        Change::Removed { key, values: v } => {
-            (RED, "- GONE   ", fact_label(key), cut(&values(v), all))
-        }
+        Change::Added { key, values: v } => (GREEN, "+ NEW    ", fact_label(key), cut(&values(v), all)),
+        Change::Removed { key, values: v } => (RED, "- GONE   ", fact_label(key), cut(&values(v), all)),
         Change::Changed { key, old, new } => {
-            let (o, n) = cut_pair(&values(old), &values(new), all);
-            (
-                YELLOW,
-                "~ CHANGED",
-                fact_label(key),
-                format!("{o}  ->  {n}"),
-            )
+            let (was, now) = cut_pair(&values(old), &values(new), all);
+            (YELLOW, "~ CHANGED", fact_label(key), format!("{was}  ->  {now}"))
         }
-        Change::Renewed {
-            old_until,
-            new_until,
-        } => (
-            DIM,
-            "  renewed",
-            "Certificate".into(),
-            format!(
-                "same authority and names, valid until {} (was {})",
-                old_or(new_until),
-                old_or(old_until)
-            ),
-        ),
+        Change::Renewed { key, old_until, new_until } => {
+            let (what, same) =
+                if key == "reg.expires" { ("Registration", "paid") } else { ("Certificate", "same authority and names, valid") };
+            (DIM, "  renewed", what.into(), format!("{same} until {} (was {})", old_or(new_until), old_or(old_until)))
+        }
+        Change::Moved { key, values: v } => (DIM, "  moved  ", fact_label(key), format!("{}, behind the same CNAME", cut(&values(v), all))),
+        Change::Learned { key, values: v } => (DIM, "  noted  ", fact_label(key), cut(&values(v), all)),
         Change::Unchecked { key, why } => (YELLOW, "? UNREAD ", fact_label(key), cut(why, all)),
     }
 }
@@ -145,24 +119,20 @@ fn old_or(s: &str) -> &str {
     s.get(..10).unwrap_or(s)
 }
 
-fn print_finding(f: &Finding, indent: &str) {
+fn finding(o: &mut String, f: &Finding, indent: &str) {
     let st = severity_style(f.severity);
-    println!(
-        "{indent}{st}{:<6}{st:#} {BOLD}{}{BOLD:#}",
-        f.severity.to_string(),
-        f.title
-    );
+    out!(o, "{indent}{st}{:<6}{st:#} {BOLD}{}{BOLD:#}", f.severity.to_string(), f.title);
     let pad = format!("{indent}       ");
     for line in wrap(&f.why, 92) {
-        println!("{pad}{DIM}{line}{DIM:#}");
+        out!(o, "{pad}{DIM}{line}{DIM:#}");
     }
     let mut first = true;
     for line in wrap(&f.fix, 87) {
         if first {
-            println!("{pad}{GREEN}fix:{GREEN:#} {line}");
+            out!(o, "{pad}{GREEN}fix:{GREEN:#} {line}");
             first = false;
         } else {
-            println!("{pad}     {line}");
+            out!(o, "{pad}     {line}");
         }
     }
 }
@@ -186,80 +156,91 @@ fn wrap(s: &str, width: usize) -> Vec<String> {
 }
 
 /// Every fact of a name, grouped by area: for `show` and a name's first check.
-pub fn print_facts(h: &Host, all: bool) {
+pub fn facts(o: &mut String, h: &Host, all: bool) {
     let mut area = "";
     for (k, f) in &h.facts {
         let a = model::area(k);
         if a != area {
             area = a;
-            println!("      {CYAN}{}{CYAN:#}", model::area_label(a));
+            out!(o, "      {CYAN}{}{CYAN:#}", model::area_label(a));
         }
         let shown = match f {
             Fact::Values(v) => cut(&values(v), all),
             Fact::Unchecked(why) => format!("{YELLOW}could not check:{YELLOW:#} {}", cut(why, all)),
         };
-        println!("        {DIM}{:<24}{DIM:#} {shown}", model::short(k));
+        out!(o, "        {DIM}{:<24}{DIM:#} {shown}", model::short(k));
     }
 }
 
-fn print_host(h: &HostReport, all: bool) {
-    println!();
-    println!("  {BOLD}{}{BOLD:#}", h.name);
-    let shown: Vec<&Finding> = h
-        .findings
-        .iter()
-        .filter(|f| all || f.severity != Severity::Info)
-        .collect();
+fn host(o: &mut String, h: &HostReport, all: bool) {
+    out!(o);
+    out!(o, "  {BOLD}{}{BOLD:#}", h.name);
+    let shown: Vec<&Finding> = h.findings.iter().filter(|f| all || f.severity != Severity::Info).collect();
     let hidden = h.findings.len() - shown.len();
     if h.first {
-        println!(
-            "    {CYAN}first check:{CYAN:#} saved as the baseline; later checks show what changes"
-        );
-        print_facts(&h.facts, all);
+        out!(o, "    {CYAN}first check:{CYAN:#} saved as the baseline; later checks show what changes");
+        facts(o, &h.facts, all);
     }
+    // One cause, such as a server that does not answer, is told once with all it hides.
+    let mut unread: Vec<(&str, Vec<String>)> = Vec::new();
     for c in &h.changes {
+        if let Change::Unchecked { key, why } = c {
+            match unread.iter_mut().find(|(w, _)| w == why) {
+                Some((_, keys)) => keys.push(fact_label(key)),
+                None => unread.push((why, vec![fact_label(key)])),
+            }
+            continue;
+        }
         let (st, tag, label, text) = change_line(c, all);
         match c {
             // Too long for one line: what it was, then what it is.
             Change::Changed { old, new, .. } if text.chars().count() > TWO_LINES => {
-                println!("    {st}{tag}{st:#} {label}");
-                let (o, n) = cut_pair(&values(old), &values(new), all);
-                println!("        {DIM}was{DIM:#} {o}");
-                println!("        {BOLD}now{BOLD:#} {n}");
+                out!(o, "    {st}{tag}{st:#} {label}");
+                let (was, now) = cut_pair(&values(old), &values(new), all);
+                out!(o, "        {DIM}was{DIM:#} {was}");
+                out!(o, "        {BOLD}now{BOLD:#} {now}");
             }
-            _ => println!("    {st}{tag}{st:#} {label:<22} {text}"),
+            _ => out!(o, "    {st}{tag}{st:#} {label:<26} {text}"),
         }
     }
+    for (why, keys) in unread {
+        let more = match keys.len() {
+            1 => String::new(),
+            n => format!(" {DIM}(and {} more){DIM:#}", n - 1),
+        };
+        out!(o, "    {YELLOW}? UNREAD {YELLOW:#} {:<26} {}{more}", keys[0], cut(why, all));
+    }
     for f in &shown {
-        print_finding(f, "    ");
+        finding(o, f, "    ");
     }
     if !h.first && h.changes.is_empty() && shown.is_empty() {
-        println!("    {GREEN}[OK]{GREEN:#} no changes, nothing to fix");
+        out!(o, "    {GREEN}[OK]{GREEN:#} no changes, nothing to fix");
+    }
+    if h.ignored > 0 {
+        out!(o, "    {DIM}+ {} ignored, as you asked{DIM:#}", h.ignored);
     }
     if hidden > 0 {
-        println!("    {DIM}+ {hidden} for information (--all shows them){DIM:#}");
+        out!(o, "    {DIM}+ {hidden} for information (--all shows them){DIM:#}");
     }
 }
 
-pub fn print(r: &Report, all: bool) {
+pub fn text(r: &Report, all: bool) -> String {
+    let mut out = String::new();
+    let o = &mut out;
     let base = match &r.baseline_at {
         Some(b) => format!("  {DIM}(baseline accepted {}){DIM:#}", when(b)),
         None => String::new(),
     };
-    println!(
-        "  {DIM}{:<10}{DIM:#} {} name{}{base}",
-        "Checked",
-        r.hosts.len(),
-        if r.hosts.len() == 1 { "" } else { "s" }
-    );
+    out!(o, "  {DIM}{:<10}{DIM:#} {} name{}{base}", "Checked", r.hosts.len(), if r.hosts.len() == 1 { "" } else { "s" });
     for h in &r.hosts {
-        print_host(h, all);
+        host(o, h, all);
     }
-    println!();
-    summary(r);
+    out!(o);
+    summary(o, r);
+    out
 }
 
-fn summary(r: &Report) {
+fn summary(o: &mut String, r: &Report) {
     let changes = r.changes();
     let unread = r.unchecked();
     let counts = format!(
@@ -270,30 +251,24 @@ fn summary(r: &Report) {
         r.count(Severity::Info)
     );
     if changes > 0 {
-        println!(
-            "  {RED}[!!] {changes} CHANGE{}{RED:#}  {counts}",
-            if changes == 1 { "" } else { "S" }
-        );
-        println!("  {DIM}If they are yours: domaindrift accept{DIM:#}");
+        out!(o, "  {RED}[!!] {changes} CHANGE{}{RED:#}  {counts}", if changes == 1 { "" } else { "S" });
+        out!(o, "  {DIM}If they are yours: domaindrift accept{DIM:#}");
     } else {
-        let what = if r.hosts.iter().all(|h| h.first) {
-            "BASELINE SAVED"
-        } else {
-            "NO CHANGES"
-        };
+        let what = if r.hosts.iter().all(|h| h.first) { "BASELINE SAVED" } else { "NO CHANGES" };
         if r.count(Severity::High) + r.count(Severity::Medium) > 0 {
-            println!("  {YELLOW}[!!] {what}, BUT FIX THESE{YELLOW:#}  {counts}");
+            out!(o, "  {YELLOW}[!!] {what}, BUT FIX THESE{YELLOW:#}  {counts}");
         } else {
-            println!("  {GREEN}[OK] {what}{GREEN:#}  {counts}");
+            out!(o, "  {GREEN}[OK] {what}{GREEN:#}  {counts}");
         }
     }
     if unread > 0 {
-        println!(
+        out!(
+            o,
             "  {YELLOW}[??]{YELLOW:#} {unread} thing{} could not be checked this time: that is not a \"no change\"",
             if unread == 1 { "" } else { "s" }
         );
     }
-    println!("  {DIM}Read-only: domaindrift only asked DNS and fetched response headers.{DIM:#}");
+    out!(o, "  {DIM}Read-only: domaindrift only asked questions and changed nothing.{DIM:#}");
 }
 
 pub fn markdown(r: &Report) -> String {
@@ -329,22 +304,12 @@ pub fn markdown(r: &Report) -> String {
             let _ = writeln!(s);
         }
         for f in &h.findings {
-            let _ = writeln!(
-                s,
-                "- **{}** {}. {} Fix: {}",
-                f.severity,
-                md(&f.title),
-                md(&f.why),
-                md(&f.fix)
-            );
+            let _ = writeln!(s, "- **{}** {}. {} Fix: {}", f.severity, md(&f.title), md(&f.why), md(&f.fix));
         }
         if !h.findings.is_empty() {
             let _ = writeln!(s);
         }
-        let _ = writeln!(
-            s,
-            "<details><summary>Everything seen</summary>\n\n| What | Value |\n|---|---|"
-        );
+        let _ = writeln!(s, "<details><summary>Everything seen</summary>\n\n| What | Value |\n|---|---|");
         for (k, f) in &h.facts.facts {
             let v = match f {
                 Fact::Values(v) => values(v),

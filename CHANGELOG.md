@@ -1,5 +1,31 @@
 # Changelog
 
+## 1.0.0
+
+New:
+
+- **The registration of each domain**, from its registry (RDAP): registrar, end date and status. Findings: `reg.expiring`, `reg.deleting`, `reg.hold`, `reg.no-lock`. A new registrar is a change; a domain paid for longer is one quiet line. `--no-registry` turns it off.
+- **Names anyone can register.** When a mail server, a name server or an SPF `include` is in a domain that does not exist, the registry is asked whether it is free. New finding `dns.ns-missing`.
+- **The MTA-STS policy file** is read and compared with the mail servers: `mail.mta-sts-broken`, `mail.mta-sts-mismatch`.
+- `--ignore` and `ignore` in the configuration file, for all names or one.
+- Names are accepted as web addresses and with letters such as `ü`.
+- The installer works on macOS.
+
+Fixed:
+
+- **A TXT record with a letter such as `ü` near its start could crash the whole run.**
+- **False alarms for short certificates.** One of 45 or 6 days was reported although its renewal was not due. The limits now follow the certificate's life.
+- **A subdomain without a DMARC record was reported although the record above it covers it.** DMARC follows RFC 9989 now: `sp`, `t=y` and `psd` count, `pct` does not.
+- What could not be read when the baseline was accepted, and what an older version did not look at, is no longer a change. It is shown once as `noted` and added.
+- New addresses behind an unchanged CNAME are not a change.
+- An answer that was cut off, or that came after an "Early Hints" answer, was read as an answer without headers.
+- `Strict-Transport-Security: max-age=0` counts as switched off.
+- An SPF `include` reached in two ways was counted once and reported as a loop. Receivers count it twice, and so does DomainDrift now.
+- A long Content-Security-Policy was judged by its first 1024 characters.
+- `show` now writes `--report`.
+- A reader that closes the output early, such as `head`, no longer causes a crash.
+- One server that does not answer is one line, not one for each fact it hides.
+
 ## 0.2.0
 
 - **Breaking: new exit codes, the same in every Kindware tool.** `0` nothing to report. `1` findings at `--fail-on` (default `high`) or worse (was `2`). `2` something could not be checked, or the run failed (was `3` for "could not check" and `1` for errors). `3` something changed since the baseline but nothing is wrong (was `2`). A script that alerts on "anything but 0" keeps working; one that tests for a specific code must change.

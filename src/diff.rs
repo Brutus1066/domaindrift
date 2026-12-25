@@ -21,10 +21,23 @@ pub enum Change {
         old: Vec<String>,
         new: Vec<String>,
     },
-    /// The certificate was replaced by one from the same organization for the same names.
+    /// The certificate was replaced by one from the same organization for the same names, or
+    /// the domain was paid for longer.
     Renewed {
+        key: String,
         old_until: String,
         new_until: String,
+    },
+    /// New addresses behind the same CNAME: whoever runs its target moves them around.
+    Moved {
+        key: String,
+        values: Vec<String>,
+    },
+    /// Not known when the baseline was accepted: it failed then, or this version is the first
+    /// to look at it. Goes into the baseline by itself.
+    Learned {
+        key: String,
+        values: Vec<String>,
     },
     /// Could not be checked now: nothing is known about it, in either direction.
     Unchecked {
@@ -39,13 +52,15 @@ impl Change {
             Change::Added { key, .. }
             | Change::Removed { key, .. }
             | Change::Changed { key, .. }
-            | Change::Unchecked { key, .. } => key,
-            Change::Renewed { .. } => "tls.certificate",
+            | Change::Unchecked { key, .. }
+            | Change::Renewed { key, .. }
+            | Change::Moved { key, .. }
+            | Change::Learned { key, .. } => key,
         }
     }
-    /// Counts as a change (exit code 3): everything but a renewal and "could not check".
+    /// Counts as a change (exit code 3).
     pub fn counts(&self) -> bool {
-        !matches!(self, Change::Renewed { .. } | Change::Unchecked { .. })
+        matches!(self, Change::Added { .. } | Change::Removed { .. } | Change::Changed { .. })
     }
 }
 
@@ -58,13 +73,18 @@ pub struct HostDiff {
 }
 
 /// Facts that change with every certificate renewal.
-const RENEWAL: [&str; 5] = [
-    "tls.certificate",
-    "tls.valid from",
-    "tls.valid until",
-    "tls.key",
-    "tls.subject",
-];
+const RENEWAL: [&str; 5] = ["tls.certificate", "tls.valid from", "tls.valid until", "tls.key", "tls.subject"];
+
+/// Facts that are missing from a baseline for a reason other than "none": older versions did not
+/// look at them, or they are there only together with something else.
+fn is_extra(key: &str) -> bool {
+    matches!(key, "dns.NS hosts" | "mail.DMARC above" | "mail.MTA-STS policy") || headers::KEYS.contains(&key) || is_optional(key)
+}
+
+/// Only there when asked for.
+fn is_optional(key: &str) -> bool {
+    key.starts_with("mail.DKIM ") || model::area(key) == "reg"
+}
 
 fn is_address(key: &str) -> bool {
     key == "dns.A" || key == "dns.AAAA"
@@ -73,50 +93,27 @@ fn is_address(key: &str) -> bool {
 /// The organization (O=) of a distinguished name, else the whole name. Authorities rotate
 /// their intermediate certificates (Let's Encrypt R10/R11), so only the organization counts.
 pub fn organization(dn: &str) -> &str {
-    dn.split(", ")
-        .find_map(|p| p.strip_prefix("O="))
-        .unwrap_or(dn)
+    dn.split(", ").find_map(|p| p.strip_prefix("O=")).unwrap_or(dn)
 }
 
 pub fn compare(old: &Host, new: &Host) -> Vec<Change> {
     let mut out = Vec::new();
-    let unchecked_areas: BTreeSet<&str> = new
-        .facts
-        .iter()
-        .filter(|(_, f)| matches!(f, Fact::Unchecked(_)))
-        .map(|(k, _)| model::area(k))
-        .collect();
+    let unchecked_areas: BTreeSet<&str> =
+        new.facts.iter().filter(|(_, f)| matches!(f, Fact::Unchecked(_))).map(|(k, _)| model::area(k)).collect();
     let name_unknown = matches!(new.facts.get("dns.name"), Some(Fact::Unchecked(_)));
 
     // Renewal: same organization, same names, only dates, key and serial changed.
     let same = |k: &str| old.get(k) == new.get(k);
-    let issuer_org = |h: &Host| {
-        h.get("tls.issuer")
-            .and_then(|v| v.first())
-            .map(|s| organization(s).to_string())
-    };
-    let cert_changed = old.get("tls.certificate").is_some()
-        && new.get("tls.certificate").is_some()
-        && !same("tls.certificate");
+    let issuer_org = |h: &Host| h.get("tls.issuer").and_then(|v| v.first()).map(|s| organization(s).to_string());
+    let cert_changed = old.get("tls.certificate").is_some() && new.get("tls.certificate").is_some() && !same("tls.certificate");
     let renewed = cert_changed
         && issuer_org(old) == issuer_org(new)
         && same("tls.names")
-        && old
-            .get("tls.certificate")
-            .is_some_and(|v| v.len() == 1 && !v[0].starts_with("no "))
-        && new
-            .get("tls.certificate")
-            .is_some_and(|v| v.len() == 1 && !v[0].starts_with("no "));
+        && old.get("tls.certificate").is_some_and(|v| v.len() == 1 && !v[0].starts_with("no "))
+        && new.get("tls.certificate").is_some_and(|v| v.len() == 1 && !v[0].starts_with("no "));
     if renewed {
-        let until = |h: &Host| {
-            h.get("tls.valid until")
-                .and_then(|v| v.first().cloned())
-                .unwrap_or_default()
-        };
-        out.push(Change::Renewed {
-            old_until: until(old),
-            new_until: until(new),
-        });
+        let until = |h: &Host| h.get("tls.valid until").and_then(|v| v.first().cloned()).unwrap_or_default();
+        out.push(Change::Renewed { key: "tls.certificate".into(), old_until: until(old), new_until: until(new) });
     }
 
     let keys: BTreeSet<&String> = old.facts.keys().chain(new.facts.keys()).collect();
@@ -124,85 +121,68 @@ pub fn compare(old: &Host, new: &Host) -> Vec<Change> {
         if renewed && (RENEWAL.contains(&key.as_str()) || key == "tls.issuer") {
             continue;
         }
+        if key == "reg.expires"
+            && let (Some([before]), Some([after])) = (old.get(key), new.get(key))
+            && before < after
+        {
+            out.push(Change::Renewed { key: key.clone(), old_until: before.clone(), new_until: after.clone() });
+            continue;
+        }
         let o = old.facts.get(key);
         let n = new.facts.get(key);
         match (o, n) {
-            (_, Some(Fact::Unchecked(why))) => out.push(Change::Unchecked {
-                key: key.clone(),
-                why: why.clone(),
-            }),
+            (_, Some(Fact::Unchecked(why))) => out.push(Change::Unchecked { key: key.clone(), why: why.clone() }),
             (Some(Fact::Unchecked(_)), Some(Fact::Values(nv))) => {
-                // Not known before: say what it is now only if something is there.
                 if !nv.is_empty() {
-                    out.push(Change::Added {
-                        key: key.clone(),
-                        values: nv.clone(),
-                    });
+                    out.push(Change::Learned { key: key.clone(), values: nv.clone() });
                 }
             }
             // The page moved to another site or is gone: the redirect says so, once.
-            (Some(Fact::Values(_)), None)
-                if headers::KEYS.contains(&key.as_str()) && new.get("web.https").is_some() => {}
+            (Some(Fact::Values(_)), None) if headers::KEYS.contains(&key.as_str()) && new.get("web.https").is_some() => {}
+            // Told at another name this time, or not asked for.
+            (Some(_), None) if is_extra(key) => {}
             (Some(Fact::Values(ov)), None) => {
-                if name_unknown || unchecked_areas.contains(model::area(key)) {
-                    out.push(Change::Unchecked {
-                        key: key.clone(),
-                        why: "not reached this time".into(),
-                    });
-                } else if !ov.is_empty() {
-                    out.push(Change::Removed {
-                        key: key.clone(),
-                        values: ov.clone(),
-                    });
+                // What was not reached is listed with its reason; the rest hangs on it.
+                let is_unknown = name_unknown || unchecked_areas.contains(model::area(key));
+                if !is_unknown && !ov.is_empty() {
+                    out.push(Change::Removed { key: key.clone(), values: ov.clone() });
+                }
+            }
+            (None, Some(Fact::Values(nv))) if is_extra(key) => {
+                if !nv.is_empty() {
+                    out.push(Change::Learned { key: key.clone(), values: nv.clone() });
                 }
             }
             (None, Some(Fact::Values(nv))) => {
                 if !nv.is_empty() {
-                    out.push(Change::Added {
-                        key: key.clone(),
-                        values: nv.clone(),
-                    });
+                    out.push(Change::Added { key: key.clone(), values: nv.clone() });
                 }
             }
             (Some(Fact::Values(ov)), Some(Fact::Values(nv))) if ov != nv => {
                 if is_address(key) {
                     let known: BTreeSet<&String> = ov.iter().chain(&old.known_addresses).collect();
-                    let added: Vec<String> =
-                        nv.iter().filter(|a| !known.contains(a)).cloned().collect();
-                    if !added.is_empty() {
-                        out.push(Change::Added {
-                            key: key.clone(),
-                            values: added,
-                        });
+                    let added: Vec<String> = nv.iter().filter(|a| !known.contains(a)).cloned().collect();
+                    let same_cname = same("dns.CNAME") && old.get("dns.CNAME").is_some_and(|c| !c.is_empty());
+                    if !added.is_empty() && same_cname {
+                        out.push(Change::Moved { key: key.clone(), values: added });
+                    } else if !added.is_empty() {
+                        out.push(Change::Added { key: key.clone(), values: added });
                     }
                     if nv.is_empty() {
-                        out.push(Change::Removed {
-                            key: key.clone(),
-                            values: ov.clone(),
-                        });
+                        out.push(Change::Removed { key: key.clone(), values: ov.clone() });
                     }
                 } else if ov.len() <= 1 && nv.len() <= 1 {
-                    out.push(Change::Changed {
-                        key: key.clone(),
-                        old: ov.clone(),
-                        new: nv.clone(),
-                    });
+                    out.push(Change::Changed { key: key.clone(), old: ov.clone(), new: nv.clone() });
                 } else {
-                    let added: Vec<String> =
-                        nv.iter().filter(|v| !ov.contains(v)).cloned().collect();
-                    let removed: Vec<String> =
-                        ov.iter().filter(|v| !nv.contains(v)).cloned().collect();
+                    // Which servers there are is told by the records themselves.
+                    let is_told = |v: &String| matches!(key.as_str(), "dns.MX hosts" | "dns.NS hosts") && v.ends_with(": exists");
+                    let added: Vec<String> = nv.iter().filter(|v| !ov.contains(v) && !is_told(v)).cloned().collect();
+                    let removed: Vec<String> = ov.iter().filter(|v| !nv.contains(v) && !is_told(v)).cloned().collect();
                     if !added.is_empty() {
-                        out.push(Change::Added {
-                            key: key.clone(),
-                            values: added,
-                        });
+                        out.push(Change::Added { key: key.clone(), values: added });
                     }
                     if !removed.is_empty() {
-                        out.push(Change::Removed {
-                            key: key.clone(),
-                            values: removed,
-                        });
+                        out.push(Change::Removed { key: key.clone(), values: removed });
                     }
                 }
             }
@@ -213,12 +193,25 @@ pub fn compare(old: &Host, new: &Host) -> Vec<Change> {
     // An issuer change within the same organization is not news.
     out.retain(|c| match c {
         Change::Changed { key, old, new } if key == "tls.issuer" => {
-            organization(old.first().map_or("", |s| s))
-                != organization(new.first().map_or("", |s| s))
+            organization(old.first().map_or("", |s| s)) != organization(new.first().map_or("", |s| s))
         }
         _ => true,
     });
     out
+}
+
+/// Puts into the baseline what it did not know, and nothing else. Also that there was nothing:
+/// what appears later is then new.
+pub fn learn(base: &mut Host, new: &Host) {
+    for (key, fact) in &new.facts {
+        let is_unknown = match base.facts.get(key) {
+            None => is_extra(key),
+            Some(known) => matches!(known, Fact::Unchecked(_)),
+        };
+        if is_unknown && fact.ok().is_some() {
+            base.facts.insert(key.clone(), fact.clone());
+        }
+    }
 }
 
 /// The new baseline for a name: what was seen now, except what could not be checked, which
@@ -231,10 +224,9 @@ pub fn accept(old: Option<&Host>, new: &Host) -> Host {
             let keep = match new.facts.get(k) {
                 Some(Fact::Unchecked(_)) => true,
                 None => {
-                    matches!(new.facts.get("dns.name"), Some(Fact::Unchecked(_)))
-                        || new.facts.iter().any(|(nk, nf)| {
-                            matches!(nf, Fact::Unchecked(_)) && model::area(nk) == model::area(k)
-                        })
+                    is_optional(k)
+                        || matches!(new.facts.get("dns.name"), Some(Fact::Unchecked(_)))
+                        || new.facts.iter().any(|(nk, nf)| matches!(nf, Fact::Unchecked(_)) && model::area(nk) == model::area(k))
                 }
                 _ => false,
             };
@@ -299,21 +291,9 @@ mod tests {
             c,
             [
                 // one value to none is a change, as with HSTS
-                Change::Changed {
-                    key: "web.CSP".into(),
-                    old: s(&["default-src 'self'"]),
-                    new: s(&[])
-                },
-                Change::Changed {
-                    key: "web.X-Frame-Options".into(),
-                    old: s(&["DENY"]),
-                    new: s(&["SAMEORIGIN"])
-                },
-                Change::Changed {
-                    key: "web.cookies".into(),
-                    old: s(&["sid: Secure; HttpOnly"]),
-                    new: s(&["sid: HttpOnly"])
-                },
+                Change::Changed { key: "web.CSP".into(), old: s(&["default-src 'self'"]), new: s(&[]) },
+                Change::Changed { key: "web.X-Frame-Options".into(), old: s(&["DENY"]), new: s(&["SAMEORIGIN"]) },
+                Change::Changed { key: "web.cookies".into(), old: s(&["sid: Secure; HttpOnly"]), new: s(&["sid: HttpOnly"]) },
             ]
         );
         assert!(c.iter().all(Change::counts));
@@ -328,39 +308,24 @@ mod tests {
         assert!(matches!(c.as_slice(), [Change::Unchecked { .. }]), "{c:?}");
         assert!(!c[0].counts());
         // and accepting keeps what was known
-        assert_eq!(
-            accept(Some(&old), &new).get("web.CSP").unwrap(),
-            ["default-src 'self'"]
-        );
+        assert_eq!(accept(Some(&old), &new).get("web.CSP").unwrap(), ["default-src 'self'"]);
     }
 
     #[test]
-    fn a_baseline_from_before_headers_were_read_shows_what_is_now_sent() {
+    fn a_baseline_from_before_headers_were_read_takes_them_in() {
         let old = host(&[("web.https", &["https://x.org/ 200"])]);
-        let new = host(&[
-            ("web.https", &["https://x.org/ 200"]),
-            ("web.CSP", &["default-src 'self'"]),
-            ("web.X-Powered-By", &[]),
-        ]);
-        assert_eq!(
-            compare(&old, &new),
-            [Change::Added {
-                key: "web.CSP".into(),
-                values: s(&["default-src 'self'"])
-            }]
-        );
+        let new = host(&[("web.https", &["https://x.org/ 200"]), ("web.CSP", &["default-src 'self'"]), ("web.X-Powered-By", &[])]);
+        assert_eq!(compare(&old, &new), [Change::Learned { key: "web.CSP".into(), values: s(&["default-src 'self'"]) }]);
+        let mut base = old;
+        learn(&mut base, &new);
+        let later = host(&[("web.https", &["https://x.org/ 200"]), ("web.X-Powered-By", &["PHP"])]);
+        assert_eq!(compare(&base, &later).iter().filter(|c| c.counts()).count(), 1, "nothing was sent, and now something is");
     }
 
     #[test]
     fn identical_and_reordered_is_no_change() {
-        let a = host(&[
-            ("dns.MX", &["10 a.x.org", "20 b.x.org"]),
-            ("dns.A", &["1.1.1.1"]),
-        ]);
-        let b = host(&[
-            ("dns.MX", &["20 b.x.org", "10 a.x.org"]),
-            ("dns.A", &["1.1.1.1"]),
-        ]);
+        let a = host(&[("dns.MX", &["10 a.x.org", "20 b.x.org"]), ("dns.A", &["1.1.1.1"])]);
+        let b = host(&[("dns.MX", &["20 b.x.org", "10 a.x.org"]), ("dns.A", &["1.1.1.1"])]);
         assert_eq!(compare(&a, &b), []);
     }
 
@@ -381,26 +346,28 @@ mod tests {
         assert_eq!(
             compare(&old, &new),
             [
-                Change::Added {
-                    key: "dns.MX".into(),
-                    values: s(&["20 c.evil.org"])
-                },
-                Change::Removed {
-                    key: "dns.MX".into(),
-                    values: s(&["20 b.x.org"])
-                },
-                Change::Changed {
-                    key: "dns.TXT".into(),
-                    old: s(&["google-site-verification=1"]),
-                    new: vec![]
-                },
-                Change::Changed {
-                    key: "mail.DMARC".into(),
-                    old: s(&["v=DMARC1; p=reject"]),
-                    new: s(&["v=DMARC1; p=none"])
-                },
+                Change::Added { key: "dns.MX".into(), values: s(&["20 c.evil.org"]) },
+                Change::Removed { key: "dns.MX".into(), values: s(&["20 b.x.org"]) },
+                Change::Changed { key: "dns.TXT".into(), old: s(&["google-site-verification=1"]), new: vec![] },
+                Change::Changed { key: "mail.DMARC".into(), old: s(&["v=DMARC1; p=reject"]), new: s(&["v=DMARC1; p=none"]) },
             ]
         );
+    }
+
+    #[test]
+    fn a_mail_server_is_told_once() {
+        let at = |mx: &str, state: &str| host(&[("dns.MX", &["10 a.org", mx]), ("dns.MX hosts", &["a.org: exists", state])]);
+        let old = at("20 b.org", "b.org: exists");
+        assert!(compare(&old, &at("20 c.org", "c.org: exists")).iter().all(|c| c.key() == "dns.MX"));
+        let gone = compare(&old, &at("20 b.org", "b.org: does not exist"));
+        assert_eq!(gone, [Change::Added { key: "dns.MX hosts".into(), values: s(&["b.org: does not exist"]) }]);
+    }
+
+    #[test]
+    fn what_was_not_asked_this_time_stays_accepted() {
+        let old = host(&[("reg.registrar", &["Shop"]), ("mail.DKIM a", &["v=DKIM1"]), ("dns.MX", &["10 a.org"])]);
+        let h = accept(Some(&old), &host(&[]));
+        assert!(h.get("reg.registrar").is_some() && h.get("mail.DKIM a").is_some() && h.get("dns.MX").is_none());
     }
 
     #[test]
@@ -412,19 +379,10 @@ mod tests {
         // a never-seen address
         assert_eq!(
             compare(&old, &host(&[("dns.A", &["1.1.1.1", "6.6.6.6"])])),
-            [Change::Added {
-                key: "dns.A".into(),
-                values: s(&["6.6.6.6"])
-            }]
+            [Change::Added { key: "dns.A".into(), values: s(&["6.6.6.6"]) }]
         );
         // every address gone
-        assert_eq!(
-            compare(&old, &host(&[("dns.A", &[])])),
-            [Change::Removed {
-                key: "dns.A".into(),
-                values: s(&["1.1.1.1", "1.1.1.2"])
-            }]
-        );
+        assert_eq!(compare(&old, &host(&[("dns.A", &[])])), [Change::Removed { key: "dns.A".into(), values: s(&["1.1.1.1", "1.1.1.2"]) }]);
     }
 
     fn cert(fp: &str, issuer: &str, names: &[&str], until: &str) -> Host {
@@ -440,57 +398,27 @@ mod tests {
 
     #[test]
     fn renewal_is_quiet_new_authority_is_not() {
-        let old = cert(
-            "aa",
-            "C=US, O=Let's Encrypt, CN=R10",
-            &["x.org"],
-            "2027-01-01T00:00:00Z",
-        );
-        let new = cert(
-            "bb",
-            "C=US, O=Let's Encrypt, CN=R11",
-            &["x.org"],
-            "2027-03-01T00:00:00Z",
-        );
+        let old = cert("aa", "C=US, O=Let's Encrypt, CN=R10", &["x.org"], "2027-01-01T00:00:00Z");
+        let new = cert("bb", "C=US, O=Let's Encrypt, CN=R11", &["x.org"], "2027-03-01T00:00:00Z");
         let d = compare(&old, &new);
         assert_eq!(
             d,
             [Change::Renewed {
+                key: "tls.certificate".into(),
                 old_until: "2027-01-01T00:00:00Z".into(),
                 new_until: "2027-03-01T00:00:00Z".into()
             }]
         );
         assert!(!d[0].counts());
         // another authority
-        let other = cert(
-            "cc",
-            "C=US, O=Shady CA, CN=X1",
-            &["x.org"],
-            "2027-03-01T00:00:00Z",
-        );
+        let other = cert("cc", "C=US, O=Shady CA, CN=X1", &["x.org"], "2027-03-01T00:00:00Z");
         let d = compare(&old, &other);
-        assert!(
-            d.iter()
-                .any(|c| matches!(c, Change::Changed { key, .. } if key == "tls.issuer")),
-            "{d:?}"
-        );
-        assert!(
-            d.iter()
-                .any(|c| matches!(c, Change::Changed { key, .. } if key == "tls.certificate"))
-        );
+        assert!(d.iter().any(|c| matches!(c, Change::Changed { key, .. } if key == "tls.issuer")), "{d:?}");
+        assert!(d.iter().any(|c| matches!(c, Change::Changed { key, .. } if key == "tls.certificate")));
         // more names
-        let more = cert(
-            "dd",
-            "C=US, O=Let's Encrypt, CN=R11",
-            &["x.org", "y.org"],
-            "2027-03-01T00:00:00Z",
-        );
+        let more = cert("dd", "C=US, O=Let's Encrypt, CN=R11", &["x.org", "y.org"], "2027-03-01T00:00:00Z");
         let d = compare(&old, &more);
-        assert!(
-            d.iter()
-                .any(|c| matches!(c, Change::Added { key, .. } if key == "tls.names")),
-            "{d:?}"
-        );
+        assert!(d.iter().any(|c| matches!(c, Change::Added { key, .. } if key == "tls.names")), "{d:?}");
         assert!(!d.iter().any(|c| matches!(c, Change::Renewed { .. })));
     }
 
@@ -500,34 +428,58 @@ mod tests {
         let mut new = host(&[]);
         new.set("tls.certificate", Fact::Unchecked("timed out".into()));
         let d = compare(&old, &new);
-        assert!(
-            d.iter().all(|c| matches!(c, Change::Unchecked { .. })),
-            "{d:?}"
-        );
+        assert!(d.iter().all(|c| matches!(c, Change::Unchecked { .. })), "{d:?}");
         assert!(d.iter().all(|c| !c.counts()));
-        assert_eq!(d.len(), 6);
+        assert_eq!(d.len(), 1, "one reason, told once");
         // DNS failure for the whole name
         let mut new = Host::new("x.org");
         new.set("dns.name", Fact::Unchecked("DNS: timed out".into()));
         let d = compare(&host(&[("dns.MX", &["10 a.x.org"])]), &new);
-        assert!(
-            d.iter().all(|c| matches!(c, Change::Unchecked { .. })),
-            "{d:?}"
-        );
-        assert_eq!(d.len(), 2);
+        assert!(d.iter().all(|c| matches!(c, Change::Unchecked { .. })), "{d:?}");
+        assert_eq!(d.len(), 1);
+    }
+
+    #[test]
+    fn addresses_behind_the_same_cname_only_move() {
+        let at = |cname: &str, a: &str| host(&[("dns.CNAME", &[cname]), ("dns.A", &[a])]);
+        let old = at("x.cdn.example", "1.1.1.1");
+        let c = compare(&old, &at("x.cdn.example", "2.2.2.2"));
+        assert_eq!(c, [Change::Moved { key: "dns.A".into(), values: s(&["2.2.2.2"]) }]);
+        assert!(!c[0].counts());
+        assert_eq!(compare(&old, &at("other.example", "2.2.2.2")).iter().filter(|c| c.counts()).count(), 2);
+    }
+
+    #[test]
+    fn what_was_not_known_is_learned_quietly() {
+        let mut old = host(&[("dns.MX", &["10 a.x.org"])]);
+        old.set("web.Server", Fact::Unchecked("timed out".into()));
+        let new = host(&[
+            ("dns.MX", &["10 b.x.org"]),
+            ("web.Server", &["nginx"]),
+            ("reg.expires", &["2027-01-01T00:00:00Z"]),
+            ("mail.DKIM google", &[]),
+        ]);
+        let learned: Vec<String> = compare(&old, &new).iter().filter(|c| !c.counts()).map(|c| c.key().to_string()).collect();
+        assert_eq!(learned, ["reg.expires", "web.Server"]);
+        learn(&mut old, &new);
+        assert_eq!(old.get("dns.MX").unwrap(), ["10 a.x.org"], "a change is not accepted");
+        assert_eq!(compare(&old, &new).len(), 1);
+        // told at another name this time
+        assert_eq!(compare(&host(&[("reg.expires", &["2027-01-01T00:00:00Z"])]), &host(&[])), []);
+    }
+
+    #[test]
+    fn a_domain_paid_for_longer_is_quiet_and_shorter_is_not() {
+        let at = |d: &str| host(&[("reg.expires", &[d]), ("reg.registrar", &["Shop"])]);
+        let c = compare(&at("2027-01-01T00:00:00Z"), &at("2028-01-01T00:00:00Z"));
+        assert!(matches!(&c[..], [Change::Renewed { key, .. }] if key == "reg.expires"));
+        assert!(compare(&at("2028-01-01T00:00:00Z"), &at("2027-01-01T00:00:00Z"))[0].counts());
     }
 
     #[test]
     fn a_page_that_moved_to_another_site_is_one_change() {
-        let old = host(&[
-            ("web.https", &["https://x.org/ 200"]),
-            ("web.CSP", &["default-src 'self'"]),
-            ("web.Server", &["nginx"]),
-        ]);
-        let new = host(&[(
-            "web.https",
-            &["https://x.org/ 302 -> https://y.example/ (outside)"],
-        )]);
+        let old = host(&[("web.https", &["https://x.org/ 200"]), ("web.CSP", &["default-src 'self'"]), ("web.Server", &["nginx"])]);
+        let new = host(&[("web.https", &["https://x.org/ 302 -> https://y.example/ (outside)"])]);
         let c = compare(&old, &new);
         assert_eq!(c.len(), 1, "{c:?}");
         assert_eq!(c[0].key(), "web.https");

@@ -362,12 +362,13 @@ dependencies = [
 
 [[package]]
 name = "domaindrift"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "anstream",
  "anstyle",
  "clap",
  "hickory-resolver",
+ "idna",
  "jiff",
  "kindware-core",
  "rcgen",

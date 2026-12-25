@@ -86,11 +86,7 @@ impl Cookie {
         if let Some(s) = &self.same_site {
             flags.push(format!("SameSite={s}"));
         }
-        if flags.is_empty() {
-            format!("{}: no flags", self.name)
-        } else {
-            format!("{}: {}", self.name, flags.join("; "))
-        }
+        if flags.is_empty() { format!("{}: no flags", self.name) } else { format!("{}: {}", self.name, flags.join("; ")) }
     }
 }
 
@@ -109,31 +105,56 @@ pub struct Security {
     pub cookies: Vec<Cookie>,
 }
 
-/// The longest header value kept.
-pub const MAX_VALUE: usize = 1024;
+/// The longest header value kept. A policy that is cut would be judged wrongly, and real ones
+/// have several thousand characters.
+pub const MAX_VALUE: usize = 16 * 1024;
 
-/// The start of an HTTP response.
+/// An HTTP answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Response {
     pub status: u16,
     pub location: Option<String>,
     pub hsts: Option<String>,
     pub security: Security,
+    /// Whether browsers accept the server's certificate; always fine for plain http.
+    pub trust: Result<(), String>,
+    /// Empty unless it was asked for.
+    pub body: Vec<u8>,
+}
+
+/// `GET path` from a host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ask {
+    pub https: bool,
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+    /// Also read the body, asking for this type. Otherwise only the headers are read.
+    pub body: Option<&'static str>,
+}
+
+/// Why there was no answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Miss {
+    /// The computer is there and nothing listens on the port: a fact, not a failure.
+    Refused(String),
+    TimedOut(String),
+    Failed(String),
+}
+
+impl Miss {
+    pub fn why(&self) -> &str {
+        match self {
+            Miss::Refused(w) | Miss::TimedOut(w) | Miss::Failed(w) => w,
+        }
+    }
 }
 
 pub trait Net: Clone + Send + Sync + 'static {
     fn dns(&self, name: &str, t: Rtype) -> impl Future<Output = Dns> + Send;
     /// A TLS handshake with `host` at `addr`, port 443.
-    fn cert(&self, host: &str, addr: IpAddr) -> impl Future<Output = Result<Cert, String>> + Send;
-    /// `GET path` from `host` at `addr`; headers only.
-    fn get(
-        &self,
-        https: bool,
-        host: &str,
-        port: u16,
-        path: &str,
-        addr: IpAddr,
-    ) -> impl Future<Output = Result<Response, String>> + Send;
+    fn cert(&self, host: &str, addr: IpAddr) -> impl Future<Output = Result<Cert, Miss>> + Send;
+    fn get(&self, ask: Ask, addr: IpAddr) -> impl Future<Output = Result<Response, Miss>> + Send;
 }
 
 /// Why an address is not one to connect to without `--allow-private`, if it is not.
@@ -217,13 +238,7 @@ mod tests {
         ] {
             assert!(not_public(bad.parse().unwrap()).is_some(), "{bad}");
         }
-        for good in [
-            "1.1.1.1",
-            "93.184.215.14",
-            "100.128.0.1",
-            "2606:4700::1111",
-            "::ffff:8.8.8.8",
-        ] {
+        for good in ["1.1.1.1", "93.184.215.14", "100.128.0.1", "2606:4700::1111", "::ffff:8.8.8.8"] {
             assert_eq!(not_public(good.parse().unwrap()), None, "{good}");
         }
     }
